@@ -10,15 +10,73 @@ this plugin auto-resumes on boot.
 from __future__ import absolute_import
 
 import os
+import re
 import subprocess
 import threading
 import time
 
 import octoprint.plugin
 from octoprint.events import Events
+from octoprint.util import RepeatedTimer
 
-from . import cycle
+from . import cycle, safety
 from .plug import PLUG_TYPES, PlugError, make_plug
+
+# Boot safety (blackout recovery) -- see safety.py for the full rationale.
+SAFETY_TAG_PREFIX = "plugin:sandtable:safety"
+SAFETY_SETTLE_SECONDS = 3.0  # minimum settle after a connect (the configurable one defaults to 20 s)
+SAFETY_TICK_SECONDS = 2.0
+# Fallback only: OctoPrint replays a Connected that happened before startup,
+# so on_event normally sees every connect. If none arrived this long after
+# startup but the printer is operational, treat it as a fresh connect.
+STARTUP_CONNECT_CHECK_SECONDS = 20.0
+SAFETY_STATE_FILE = "carriage_sector.json"
+GRBL_RESTORE_FILE = "grbl_restore.json"  # GRBL settings changed for the sequence, still to put back
+# Sent after each of our commands: GRBL answers $G with a "[GC:...]" line only
+# once every earlier line has run. A bare "ok" can't tell us that: BGS polls
+# with "?\n", GRBL answers the empty line with "ok", and while GRBL is busy
+# (homing, dwell) those oks pile up and arrive in a burst afterwards (seen on
+# the real table, 2026-12-02: 9 stray oks right after $H).
+SYNC_BARRIER = "$G"
+_SETTING_CMD_RE = re.compile(r"^\$(\d+)\s*=\s*(\S+)$")
+_GRBL_SETTING_RE = re.compile(r"^\$(\d+)\s*=\s*([-+]?[\d.]+)")
+_ALARM_CODE_RE = re.compile(r"alarm:\s*(\d+)", re.IGNORECASE)
+
+# Most of our gcode files never set their own F, relying on whatever feedrate
+# carried over from the previous job -- true for every job UNTIL the first one
+# after a cold boot/reset, when GRBL's modal feedrate is genuinely undefined.
+# Real incident: wiper_2.gcode (no F anywhere in the file) was the first file
+# printed after an overnight power-off; every line was rejected with "error:22
+# Undefined feed rate" and the machine sat Idle for 25+ minutes doing nothing.
+DEFAULT_SAFE_FEEDRATE = 2000
+
+# Every internal timeout uses the monotonic clock. The Pi has no RTC: it boots
+# with fake-hwclock's last saved time and NTP then steps the wall clock by
+# hours (2026-12-04 06:01: 22:17 -> 06:01 in the middle of the boot homing).
+# Every time.time() deadline expired at once, and so did Event.wait(timeout),
+# which on Python 3.7 also waits on the wall clock: the cycle gave up on a
+# homing that finished fine 47 s later. time.sleep() is a relative wait, safe.
+_now = time.monotonic
+
+
+def _wait_for(event, timeout, poll=0.1):
+    """event.wait(timeout) that a wall-clock step can't cut short."""
+    deadline = _now() + timeout
+    while not event.is_set():
+        left = deadline - _now()
+        if left <= 0:
+            return False
+        time.sleep(min(poll, left))
+    return True
+
+
+# Power-off robustness (2026-12-03 22:10): an under-voltage had hung the Pi's
+# Wi-Fi chip, the single "off" request to the plug failed, and the table stayed
+# on all night. Now: retry for poweroff_retry_minutes; if the plug is still
+# unreachable, reboot once (that resets the Wi-Fi chip) and power off after.
+POWEROFF_RETRY_SECONDS = 30.0
+POWEROFF_PENDING_FILE = "poweroff_pending.json"
+POWEROFF_PENDING_MAX_AGE = 30 * 60  # older = not from our own reboot: ignored
 
 
 class CycleError(Exception):
@@ -27,6 +85,7 @@ class CycleError(Exception):
 
 class SandTablePlugin(
     octoprint.plugin.StartupPlugin,
+    octoprint.plugin.ShutdownPlugin,
     octoprint.plugin.SettingsPlugin,
     octoprint.plugin.TemplatePlugin,
     octoprint.plugin.AssetPlugin,
@@ -49,6 +108,42 @@ class SandTablePlugin(
         self._recover_attempts = 0
         self._stop_complete = threading.Event()
         self._stop_complete.set()  # nothing in-flight until a skip clears it
+
+        # --- boot safety: persisted sector + escape-then-home after a reset ---
+        self._tracker_lock = threading.RLock()
+        self._tracker = safety.MotionTracker()
+        self._persister = None
+        self._persisted_key = None
+        self._persisted_box = None  # precise box pinned at the last homing start (safety module doc)
+        self._persisted_saved_at = None
+        self._safety_cfg = None
+        self._safety_ready = threading.Event()  # closed while the position is unknown
+        self._safety_ready.set()
+        self._guard_armed = False  # hold back everyone else's motion while set
+        self._guard_dropped = 0
+        self._safety_running = False
+        self._safety_rerun = False
+        self._safety_state = "disabled"
+        self._safety_message = ""
+        self._safety_blocking = None
+        self._safety_gate_error = None
+        self._safety_last = None
+        self._last_homed_at = None
+        self._homing_inflight = False
+        self._ack_lock = threading.Lock()
+        self._await = None
+        self._ack_seq = 0
+        self._conn_epoch = 0
+        self._grbl_settings = {}
+        self._foreign_paused = False
+        self._tick_timer = None
+        self._restore_path = None
+        self._restore_pending = {}
+        self._connected_seen = False
+        self._park_last = None  # (timestamp, message) of the last park-before-power-off
+        self._poweroff_status = None  # what the last power-off attempt is doing / did
+        self._init_safety()
+        self._poweroff_after_reboot = self._take_poweroff_request()
 
     # --------------------------------------------------------------- settings
     def get_settings_defaults(self):
@@ -73,6 +168,31 @@ class SandTablePlugin(
             "dry_run": True,             # SAFE DEFAULT: never actually power off/shut down
             "eraser_index": 0,           # persisted round-robin pointers
             "draw_index": 0,
+            # Boot safety (blackout recovery): after every controller reset, move
+            # away from the nearest edges first, then home. Opt-in.
+            "safety_enabled": False,
+            "safety_grid": 2,            # sectors per axis: 2 = the four quadrants
+            "table_min_x": 0,            # real calibrated bed, same as manualdraw/sandtable-viewer
+            "table_max_x": 370,
+            "table_min_y": 0,
+            "table_max_y": 400,
+            "safety_escape_feedrate": 1500,
+            "safety_homing_command": "$H",
+            "safety_homing_timeout": 120,
+            "safety_home_x": "0",        # G-code X/Y where homing leaves the carriage; blank = unknown
+            "safety_home_y": "0",        # (this GRBL sets the origin at the home corner: 0, 0)
+            "safety_window_moves": safety.DEFAULT_WINDOW_MOVES,  # restart needed after a change
+            "safety_settle_seconds": 20,       # wait after a connect before $$ (was the Event Manager's G04P20.)
+            "safety_soft_limits_off": True,    # $20=0 for the escape, back to $20=1 after homing
+            "safety_hard_limits_on": True,     # $21=1 right before $H, back to $21=0 after
+            # Park before a scheduled power-off: if the carriage is within
+            # park_margin mm of an edge, move it inward just that much.
+            "park_enabled": True,
+            "park_margin": 50,
+            # If the plug can't be reached at power-off: keep retrying this long,
+            # then reboot the Pi once (resets a hung Wi-Fi chip) and try again.
+            "poweroff_retry_minutes": 10,
+            "poweroff_reboot_on_failure": True,
         }
 
     def get_settings_restricted_paths(self):
@@ -81,6 +201,16 @@ class SandTablePlugin(
 
     def on_settings_save(self, data):
         octoprint.plugin.SettingsPlugin.on_settings_save(self, data)
+        self._refresh_safety_cfg()
+        if not self._safety_enabled() and not self._safety_running:
+            # Turned off: never leave the cycle waiting on a homing that won't come.
+            self._guard_armed = False
+            self._safety_blocking = None
+            self._safety_ready.set()
+            self._set_safety_state("disabled", "")
+        elif self._safety_enabled() and self._safety_state == "disabled":
+            self._set_safety_state("idle", "runs at the next controller connect (or press the button)")
+        self._persist_if_changed()  # bounds/grid may have changed
         # If the master switch was just enabled, arm autostart (no-op if running).
         self._maybe_autostart(reason="settings")
 
@@ -99,11 +229,45 @@ class SandTablePlugin(
 
     # ----------------------------------------------------------------- events
     def on_after_startup(self):
+        self._tick_timer = RepeatedTimer(SAFETY_TICK_SECONDS, self._safety_tick)
+        self._tick_timer.start()
+        # Not an immediate _on_controller_connected(): the replayed Connected
+        # event does that, and handling the same connect twice re-ran the whole
+        # escape + homing (seen on the real table, 2026-12-02).
+        # (A sleeping thread, not threading.Timer: that waits on the wall clock.)
+        self._run_bg(self._startup_connect_check, STARTUP_CONNECT_CHECK_SECONDS)
+        if self._poweroff_after_reboot:
+            self._run_bg(self._resume_power_off)
         self._maybe_autostart(reason="startup")
+
+    def _startup_connect_check(self, delay=0.0):
+        if delay:
+            time.sleep(delay)
+        if not self._connected_seen and self._printer.is_operational():
+            self._logger.info("SandTable: connected without a Connected event: treating it as a fresh connect")
+            self._on_controller_connected()
+
+    def on_shutdown(self):
+        if self._persister is not None:
+            self._persister.flush(timeout=3.0)
 
     def on_event(self, event, payload):
         if event == Events.CONNECTED:
+            self._connected_seen = True
+            self._conn_epoch += 1
+            self._on_controller_connected()
             self._maybe_autostart(reason="connected")
+        elif event == Events.DISCONNECTED:
+            self._conn_epoch += 1
+            self._invalidate_position("controller disconnected")
+        elif event == Events.PRINT_STARTED:
+            if self._guard_armed:
+                # Something (f1sisyphus, a manual print...) started before the
+                # escape + homing finished. Its motion is already being held
+                # back by the sending hook; pause it so it resumes intact after.
+                self._logger.warning("SandTable: boot safety: pausing a print that started before homing finished")
+                self._foreign_paused = True
+                self._printer.pause_print()
         elif event == Events.PRINT_DONE:
             self._run_bg(self._handle_print_done, payload)
         elif event in (Events.PRINT_FAILED, Events.PRINT_CANCELLED, Events.ERROR):
@@ -129,16 +293,30 @@ class SandTablePlugin(
             self._last_error = None
             self._recover_attempts = 0
             self._running = True
+            if self._poweroff_after_reboot:
+                self._logger.info("SandTable: a cycle was started: cancelling the pending power-off")
+                self._poweroff_after_reboot = None
 
         action, phase, rnd = cycle.START
         self._round = rnd
         self._phase = phase
+        if self._safety_enabled() and not self._safety_ready.is_set():
+            # Escape + homing still running: don't hold the caller (the Shelly
+            # waker's HTTP request) for a minute -- start once it's done.
+            self._run_bg(self._first_action_bg, action)
+            return True, "Cycle started (waiting for the boot-safety escape + homing)"
         try:
             self._do_action(action)
         except (CycleError, ValueError, PlugError) as exc:
             self._stop_with_error(str(exc))
             return False, str(exc)
         return True, "Cycle started"
+
+    def _first_action_bg(self, action):
+        try:
+            self._do_action(action)
+        except (CycleError, ValueError, PlugError) as exc:
+            self._stop_with_error(str(exc))
 
     def stop_cycle(self):
         with self._lock:
@@ -187,8 +365,8 @@ class SandTablePlugin(
         return True, "Skipping current pattern"
 
     def _wait_until_not_printing(self, timeout):
-        deadline = time.time() + timeout
-        while time.time() < deadline and self._printer.is_printing():
+        deadline = _now() + timeout
+        while _now() < deadline and self._printer.is_printing():
             time.sleep(0.1)
 
     def _immediate_stop(self):
@@ -226,7 +404,7 @@ class SandTablePlugin(
             time.sleep(0.5)
             self._printer.commands("$X", force=True)
             time.sleep(0.2)
-            self._printer.commands("G1 F2000", force=True)
+            self._printer.commands("G1 F{}".format(DEFAULT_SAFE_FEEDRATE), force=True)
         except Exception:
             self._logger.exception("SandTable: immediate stop failed")
 
@@ -254,7 +432,7 @@ class SandTablePlugin(
             # reset/alarm and every one bounces off with "error:9 G-code
             # lock". Block until the other thread signals it's genuinely
             # done before touching the printer again.
-            self._stop_complete.wait(timeout=10)
+            _wait_for(self._stop_complete, 10)
         elif action in (cycle.ACTION_PRINT_ERASER, cycle.ACTION_COMPLETE):
             # After a draw, pause before the next eraser or the final power-
             # off -- but only for a *naturally finished* drawing. A manual
@@ -334,6 +512,7 @@ class SandTablePlugin(
             "SandTable: %s -- recovery attempt %d/3, reconnecting to reset the controller",
             reason, attempt,
         )
+        self._invalidate_position("recovery reconnect")
         try:
             self._printer.disconnect()
         except Exception:
@@ -373,7 +552,7 @@ class SandTablePlugin(
 
     def _print_file(self, path):
         if not self._wait_ready():
-            raise CycleError("Printer was not ready to start the next print")
+            raise CycleError(self._safety_gate_error or "Printer was not ready to start the next print")
         with self._lock:
             self._current_path = path
             # Re-arm stop de-dup for this fresh print. Safe against the twin-event
@@ -385,6 +564,11 @@ class SandTablePlugin(
             "SandTable: printing %s (%s, round %d/%s)",
             path, self._phase, self._round + 1, rounds_label,
         )
+        # Guarantee a valid modal feedrate before every file, not just the
+        # first one after boot -- cheap (one line, harmless even when a
+        # feedrate is already set) and removes any dependency on individual
+        # gcode files remembering to set their own F. See DEFAULT_SAFE_FEEDRATE.
+        self._printer.commands("G1 F{}".format(DEFAULT_SAFE_FEEDRATE), force=True)
         self._printer.select_file(path, False, printAfterSelect=True)
 
     def _next_file(self, kind):
@@ -407,7 +591,11 @@ class SandTablePlugin(
         self._logger.error("SandTable: stopping cycle: %s", message)
 
     # --------------------------------------------------------------- power off
-    def _power_off_sequence(self):
+    def _power_off_sequence(self, after_reboot=False):
+        try:
+            self._logger.info("SandTable: park before power-off: %s", self.park_for_power_off())
+        except Exception:
+            self._logger.exception("SandTable: park before power-off failed; powering off anyway")
         dry = self._settings.get_boolean(["dry_run"])
         delay = self._settings.get_int(["off_delay_seconds"]) or 0
         shutdown = self._settings.get_boolean(["shutdown_pi"])
@@ -427,16 +615,178 @@ class SandTablePlugin(
                 self._settings.get(["plug_user"]),
                 self._settings.get(["plug_password"]),
             )
-            plug.off(delay)
-            self._logger.info("SandTable: sent power-off (delay %ss) to %s", delay, host)
-        except PlugError as exc:
-            # Couldn't cut the table's power -> do NOT shut the Pi down, or we'd
-            # leave the table running with no controller. Surface the error.
+        except PlugError as exc:  # configuration problem: retrying won't help
             self._stop_with_error("power-off failed, leaving machine on: {}".format(exc))
             return
+        error = self._plug_off_with_retries(plug, delay, host)
+        if error is None:
+            self._poweroff_status = "sent to {} (off in {}s)".format(host, delay)
+            self._logger.info("SandTable: sent power-off (delay %ss) to %s", delay, host)
+            if shutdown:
+                self._shutdown_pi()
+            return
+        if error.startswith("cancelled"):
+            self._poweroff_status = error
+            self._logger.info("SandTable: power-off %s", error)
+            return
+        # Couldn't cut the table's power -> do NOT shut the Pi down, or we'd
+        # leave the table running with no controller.
+        if (not after_reboot and self._settings.get_boolean(["poweroff_reboot_on_failure"])
+                and self._reboot_for_power_off(error)):
+            return
+        self._poweroff_status = "failed: {}".format(error)
+        self._stop_with_error("power-off failed, leaving machine on: {}".format(error))
 
-        if shutdown:
-            self._shutdown_pi()
+    def _plug_off_with_retries(self, plug, delay, host):
+        """None once the plug took the command, else the last error. Network
+        blips and a Shelly re-joining Wi-Fi last seconds; keep trying for
+        poweroff_retry_minutes. Gives up early if a new cycle gets started."""
+        minutes = self._settings.get_float(["poweroff_retry_minutes"])
+        budget = 10.0 * 60 if minutes is None else max(0.0, minutes) * 60
+        deadline = _now() + budget
+        attempt = 0
+        while True:
+            with self._lock:
+                if self._running:
+                    return "cancelled: a new cycle was started"
+            attempt += 1
+            try:
+                plug.off(delay)
+                if attempt > 1:
+                    self._logger.info("SandTable: power-off went through at attempt %d", attempt)
+                return None
+            except PlugError as exc:
+                error = str(exc)
+            left = deadline - _now()
+            if left <= 0:
+                return error
+            if attempt == 1:
+                self._logger.warning(
+                    "SandTable: power-off failed (%s); retrying every %ds for up to %d min",
+                    error, POWEROFF_RETRY_SECONDS, budget // 60,
+                )
+            self._poweroff_status = "retrying: {} unreachable ({}), attempt {}".format(host, error, attempt)
+            time.sleep(min(POWEROFF_RETRY_SECONDS, left))
+
+    def _reboot_for_power_off(self, error):
+        """The plug stayed unreachable: most likely the Pi's own network is
+        dead (2026-12-03: an under-voltage hung the Wi-Fi chip for good, while
+        the drawing carried on over USB). A reboot resets the chip; the request
+        file makes the next startup power off instead of drawing."""
+        cmd = self._settings.global_get(["server", "commands", "systemRestartCommand"])
+        if not cmd:
+            self._logger.warning("SandTable: no systemRestartCommand configured: cannot reboot to retry the power-off")
+            return False
+        path = os.path.join(self.get_plugin_data_folder(), POWEROFF_PENDING_FILE)
+        try:
+            safety.save_state_atomic(path, {"version": 1, "created": time.time(), "error": error})
+        except Exception:
+            self._logger.exception("SandTable: could not save the power-off request; not rebooting")
+            return False
+        self._poweroff_status = "rebooting to reset the network, then powering off ({})".format(error)
+        self._logger.error(
+            "SandTable: power-off still failing (%s): the Pi's network looks dead. "
+            "Rebooting with %r to reset it; the power-off runs again after the reboot.", error, cmd,
+        )
+        try:
+            subprocess.Popen(cmd, shell=True)
+        except Exception:
+            self._logger.exception("SandTable: reboot command failed")
+            try:
+                os.remove(path)
+            except OSError:
+                pass
+            return False
+        return True
+
+    def _take_poweroff_request(self):
+        """Read-and-delete the request _reboot_for_power_off left. Honoured
+        only if fresh: fake-hwclock saves the time at a clean shutdown, so after
+        our own reboot the clock reads just past `created`; after a power cut
+        it reads the last hourly save (earlier), and a later boot is too old."""
+        path = os.path.join(self.get_plugin_data_folder(), POWEROFF_PENDING_FILE)
+        data = safety.load_state(path)
+        if data is None:
+            return None
+        try:
+            os.remove(path)
+        except OSError:
+            pass
+        try:
+            age = time.time() - float(data.get("created"))
+        except (TypeError, ValueError):
+            age = None
+        if age is None or not (-5 <= age <= POWEROFF_PENDING_MAX_AGE):
+            self._logger.warning("SandTable: ignoring a stale power-off request (age %s s)", age)
+            return None
+        self._logger.warning("SandTable: rebooted to reset the network after a failed power-off: "
+                             "powering off once the table is ready (no autostart)")
+        return data
+
+    def _resume_power_off(self):
+        # Park needs a known position: let the boot-safety escape + homing finish.
+        if not self._wait_ready(timeout=120):
+            self._logger.warning("SandTable: table not ready after the reboot; powering off without parking")
+        with self._lock:
+            if self._running or not self._poweroff_after_reboot:
+                return  # someone started a cycle meanwhile
+            self._poweroff_after_reboot = None
+        self._power_off_sequence(after_reboot=True)
+
+    def park_for_power_off(self):
+        """Before a scheduled power-off: if the carriage is within park_margin
+        mm of an edge, move it inward just that much (perpendicular to the
+        edge -- every move draws in the sand, so only as far as needed). The
+        next power-on then never starts next to the frame. Needs a known
+        position: homed since the last controller reset.
+
+        Also exposed as a plugin helper, so f1sisyphus parks before its own
+        power-off. Returns a short message saying what happened."""
+        msg = self._park()
+        self._park_last = (time.time(), msg)
+        try:
+            self._plugin_manager.send_plugin_message(self._identifier, {"type": "park", "message": msg})
+        except Exception:
+            pass
+        return msg
+
+    def _park(self):
+        if not self._settings.get_boolean(["park_enabled"]):
+            return "disabled"
+        if not self._printer.is_operational():
+            return "skipped: table not connected"
+        if self._printer.is_printing():
+            return "skipped: a print is running"
+        if self._guard_armed or self._safety_running:
+            return "skipped: boot-safety escape + homing has not finished"
+        cfg = self._safety_cfg
+        epoch = self._conn_epoch
+        # G4 is answered only once GRBL has run everything queued before it:
+        # after its 'ok' the carriage is exactly at the last commanded point.
+        status, line = self._send_and_wait("G4 P0", 120, epoch)
+        if status != "ok":
+            return "skipped: GRBL did not answer G4 ({} {})".format(status, line or "")
+        with self._tracker_lock:
+            self._tracker.mark_idle()
+            frame_valid = self._tracker.frame_valid
+            pos = self._tracker.position
+        if not frame_valid:
+            return "skipped: position unknown (not homed since the last reset)"
+        dx, dy = safety.park_vector(pos, cfg["bounds"], cfg["park_margin"])
+        if not (dx or dy):
+            return "not needed: already {:.0f} mm or more from every edge".format(cfg["park_margin"])
+        cmds = safety.escape_gcode(dx, dy, cfg["escape_feedrate"])
+        move_timeout = (abs(dx) + abs(dy)) / max(cfg["escape_feedrate"] / 60.0, 1.0) + 30.0
+        for cmd in cmds:
+            status, line = self._send_and_wait(cmd, move_timeout if cmd.startswith("G4") else 15, epoch)
+            if status != "ok":
+                return "failed at {!r}: {} {}".format(cmd, status, line or "")
+        with self._tracker_lock:
+            self._tracker.mark_idle()
+        self._persist_if_changed()
+        if self._persister is not None:
+            self._persister.flush(timeout=5.0)  # the parked sector must be on the SD card before power goes
+        return "parked: moved X{:+.0f} Y{:+.0f} mm away from the edge".format(dx, dy)
 
     def _shutdown_pi(self):
         cmd = self._settings.global_get(["server", "commands", "systemShutdownCommand"])
@@ -457,6 +807,8 @@ class SandTablePlugin(
             return
         if not self._settings.get_boolean(["autostart_on_boot"]):
             return
+        if self._poweroff_after_reboot:
+            return  # we rebooted only to power off
         with self._lock:
             if self._running or self._autostart_inflight:
                 return
@@ -481,6 +833,499 @@ class SandTablePlugin(
             with self._lock:
                 self._autostart_inflight = False
 
+    # ------------------------------------------------- boot safety (blackout)
+    # Every line OctoPrint sends feeds safety.MotionTracker, which knows the
+    # box the carriage can physically be in; whenever that box's sectors
+    # change they are written (atomically, off-thread) to the data folder.
+    # After every controller reset (power-on, blackout, reconnect) the
+    # recovery sequence reads them, moves towards the centre, then homes --
+    # and nothing else may move the carriage or start a print until it's done.
+
+    def _init_safety(self):
+        self._refresh_safety_cfg()
+        window = self._settings.get_int(["safety_window_moves"]) or safety.DEFAULT_WINDOW_MOVES
+        self._tracker = safety.MotionTracker(window_moves=window)
+        path = os.path.join(self.get_plugin_data_folder(), SAFETY_STATE_FILE)
+        data = safety.load_state(path)
+        box = safety.box_from_state(data)
+        self._tracker.seed(box if box is not None else (None, None))
+        region = self._region()
+        if data is not None:
+            self._persisted_key = safety.region_key(region, self._safety_cfg["bounds"])
+            self._persisted_box = safety.pinned_box_from_state(data)
+            self._persisted_saved_at = data.get("saved_at")
+        self._persister = safety.AsyncPersister(path, self._logger)
+        self._restore_path = os.path.join(self.get_plugin_data_folder(), GRBL_RESTORE_FILE)
+        self._restore_pending = self._load_pending_restore()
+        if self._restore_pending:
+            self._logger.warning(
+                "SandTable: GRBL settings %s were changed by an interrupted boot-safety run; "
+                "they are put back at the next connect",
+                ", ".join("${}={}".format(k, v) for k, v in sorted(self._restore_pending.items())),
+            )
+        if self._safety_enabled():
+            # Position unknown until we've escaped + homed after the first connect.
+            self._safety_ready.clear()
+            self._guard_armed = True
+            self._safety_state = "pending"
+            self._safety_message = "waiting for the controller to connect"
+        self._logger.info(
+            "SandTable: boot safety %s; last saved carriage sector: %s%s",
+            "enabled" if self._safety_enabled() else "disabled",
+            safety.describe_region(region),
+            "" if self._persisted_box is None else
+            " (homing was cut short; precisely {})".format(safety.describe_box(self._persisted_box)),
+        )
+
+    def _refresh_safety_cfg(self):
+        def num(key, default):
+            try:
+                return float(self._settings.get([key]))
+            except (TypeError, ValueError):
+                return float(default)
+
+        bounds = safety.Bounds(num("table_min_x", 0), num("table_max_x", 370),
+                               num("table_min_y", 0), num("table_max_y", 400))
+        if bounds.max_x <= bounds.min_x or bounds.max_y <= bounds.min_y:
+            self._logger.warning("SandTable: invalid table bounds %s, using 0-370 x 0-400", bounds)
+            bounds = safety.Bounds(0.0, 370.0, 0.0, 400.0)
+        home = None
+        hx = str(self._settings.get(["safety_home_x"]) or "").strip()
+        hy = str(self._settings.get(["safety_home_y"]) or "").strip()
+        if hx and hy:
+            try:
+                home = (float(hx), float(hy))
+            except ValueError:
+                self._logger.warning("SandTable: ignoring non-numeric home position %r, %r", hx, hy)
+        temp, homing_temp = {}, {}
+        if self._settings.get_boolean(["safety_soft_limits_off"]):
+            temp[20] = "0"
+        if self._settings.get_boolean(["safety_hard_limits_on"]):
+            homing_temp[21] = "1"  # only around $H, like the old Event Manager sequence
+        self._safety_cfg = {
+            "bounds": bounds,
+            "grid": max(1, min(8, int(num("safety_grid", safety.DEFAULT_GRID)))),
+            "escape_feedrate": max(100.0, num("safety_escape_feedrate", 1500)),
+            "homing_command": str(self._settings.get(["safety_homing_command"]) or "").strip(),
+            "homing_timeout": max(10, int(num("safety_homing_timeout", 120))),
+            "home": home,
+            "settle": max(0.0, num("safety_settle_seconds", 20)),
+            "temp_settings": temp,
+            "homing_settings": homing_temp,
+            "park_margin": max(0.0, num("park_margin", 50)),
+        }
+
+    def _safety_enabled(self):
+        return bool(self._settings.get_boolean(["safety_enabled"]))
+
+    def _region(self):
+        cfg = self._safety_cfg
+        with self._tracker_lock:
+            box = self._tracker.box()
+        return safety.region_of(box, cfg["bounds"], cfg["grid"])
+
+    def _escape_plan(self):
+        """(where, dx, dy): a description of where the carriage can be and the
+        escape towards the centre (precise box where the sectors say "anywhere")."""
+        cfg = self._safety_cfg
+        with self._tracker_lock:
+            box = self._tracker.box()
+        region = safety.region_of(box, cfg["bounds"], cfg["grid"])
+        dx, dy = safety.escape_vector_for(box, region, cfg["bounds"])
+        where = safety.describe_region(region)
+        if (dx, dy) != safety.escape_vector(region, cfg["bounds"]):
+            where = "{} (precisely {})".format(where, safety.describe_box(box))
+        return where, dx, dy
+
+    def _persist_if_changed(self, pin=None):
+        """Cheap; called from the serial hooks. Writes only on a sector change,
+        or when the pinned precise box changes. pin: True = pin the current box
+        (homing starts), False = drop the pin (homed), None = keep it while the
+        carriage can't have left it."""
+        cfg = self._safety_cfg
+        with self._tracker_lock:
+            box = self._tracker.box()
+            region = safety.region_of(box, cfg["bounds"], cfg["grid"])
+            key = safety.region_key(region, cfg["bounds"])
+            pinned = self._persisted_box
+            if pin:
+                pinned = safety.known_box(box)
+            elif pin is not None or (pinned is not None and not safety.box_within(box, pinned)):
+                pinned = None
+            if key == self._persisted_key and pinned == self._persisted_box:
+                return
+            self._persisted_key = key
+            self._persisted_box = pinned
+        if self._persister is not None:
+            self._persister.submit(safety.state_payload(region, cfg["bounds"], box=pinned))
+
+    def _safety_tick(self):
+        with self._tracker_lock:
+            changed = self._tracker.tick(_now())
+        if changed:
+            self._persist_if_changed()
+
+    def _set_safety_state(self, state, message):
+        self._safety_state = state
+        self._safety_message = message
+        try:
+            self._plugin_manager.send_plugin_message(self._identifier, {"type": "safety", "state": state})
+        except Exception:
+            pass
+
+    # ---- controller lifecycle
+    def _invalidate_position(self, reason):
+        """The controller is being (or has been) reset: GRBL's coordinates are gone."""
+        with self._tracker_lock:
+            self._tracker.on_controller_reset()
+        self._homing_inflight = False
+        if self._safety_enabled():
+            self._safety_ready.clear()
+            self._guard_armed = True
+            if not self._safety_running:
+                self._set_safety_state("pending", "{}: waiting to escape + home".format(reason))
+        self._persist_if_changed()
+
+    def _on_controller_connected(self):
+        with self._tracker_lock:
+            self._tracker.on_controller_reset()
+        self._homing_inflight = False
+        if self._safety_enabled():
+            self._start_safety_sequence("controller connected")
+        else:
+            self._guard_armed = False
+            self._safety_ready.set()
+            if self._load_pending_restore():
+                self._run_bg(self._restore_settings_worker, self._conn_epoch)
+
+    def _start_safety_sequence(self, reason, settle=None):
+        """settle: seconds to wait first (None = the configured post-connect settle)."""
+        with self._lock:
+            if self._safety_running:
+                self._safety_rerun = True  # e.g. reconnected mid-run: go again afterwards
+                return False
+            self._safety_running = True
+            self._safety_rerun = False
+        self._safety_ready.clear()
+        self._guard_armed = True
+        if settle is None:
+            settle = max(SAFETY_SETTLE_SECONDS, self._safety_cfg["settle"])
+        self._run_bg(self._safety_worker, reason, settle)
+        return True
+
+    def _safety_worker(self, reason, settle=SAFETY_SETTLE_SECONDS):
+        epoch = self._conn_epoch
+        result = None
+        try:
+            self._set_safety_state("running", "{}: waiting {:.0f}s for the controller to settle".format(
+                reason, settle))
+            time.sleep(settle)
+            deadline = _now() + 60
+            while not self._printer.is_operational() and _now() < deadline:
+                time.sleep(0.5)
+            if not self._printer.is_operational():
+                raise CycleError("controller not connected")
+            if self._printer.is_printing() and not self._printer.is_paused():
+                self._foreign_paused = True
+                self._printer.pause_print()
+
+            cfg = self._safety_cfg
+            where, dx, dy = self._escape_plan()
+            self._logger.info(
+                "SandTable: boot safety (%s): carriage in %s -> escape X%+.1f Y%+.1f mm, then %r",
+                reason, where, dx, dy, cfg["homing_command"],
+            )
+            self._set_safety_state(
+                "running",
+                "escape X{:+.0f} Y{:+.0f} mm, then homing".format(dx, dy) if (dx or dy) else "homing",
+            )
+            result = safety.run_recovery(
+                _SafetyIO(self, epoch), dx, dy,
+                cfg["escape_feedrate"], cfg["homing_command"], cfg["homing_timeout"],
+                temp_settings=cfg["temp_settings"], pending_restore=self._load_pending_restore(),
+                homing_settings=cfg["homing_settings"],
+            )
+        except Exception as exc:
+            if not isinstance(exc, CycleError):
+                self._logger.exception("SandTable: boot safety sequence crashed")
+            result = {"escaped": False, "homed": False, "error": str(exc), "blocking": False, "notes": []}
+        finally:
+            self._finish_safety(result, epoch)
+
+    def _load_pending_restore(self):
+        if not self._restore_path:
+            return {}
+        return safety.restore_from_state(safety.load_state(self._restore_path))
+
+    def _save_pending_restore(self, restore):
+        try:
+            safety.save_state_atomic(self._restore_path, safety.restore_payload(restore))
+        except Exception:
+            self._logger.exception("SandTable: could not persist the GRBL settings to put back")
+        self._restore_pending = dict(restore)
+
+    def _restore_settings_worker(self, epoch):
+        """Boot safety is off now, but an interrupted run left GRBL settings
+        changed (a blackout between "$20=0" and "$20=1"): put them back."""
+        time.sleep(SAFETY_SETTLE_SECONDS)
+        pending = self._load_pending_restore()
+        if not pending:
+            return
+        io = _SafetyIO(self, epoch)
+        failed = {}
+        for num in sorted(pending):
+            # Generous timeout: the Event Manager homing on connect may be ahead of us.
+            status, line = io.send("${}={}".format(num, pending[num]), 150)
+            if status != "ok":
+                failed[num] = pending[num]
+        self._save_pending_restore(failed)
+        if failed:
+            self._logger.error("SandTable: could not put back GRBL settings %s", failed)
+        else:
+            self._logger.info("SandTable: put back GRBL settings %s", pending)
+
+    def _finish_safety(self, result, epoch):
+        result = result or {}
+        self._safety_last = result
+        self._restore_pending = self._load_pending_restore()
+        with self._lock:
+            self._safety_running = False
+            rerun = self._safety_rerun
+            self._safety_rerun = False
+        if rerun:
+            self._start_safety_sequence("controller reconnected")
+            return
+        if epoch != self._conn_epoch and not self._printer.is_operational():
+            # Disconnected mid-run: keep everything held until the next connect.
+            self._set_safety_state("pending", "controller disconnected during the sequence")
+            return
+
+        error = result.get("error")
+        self._safety_blocking = error if result.get("blocking") else None
+        if error:
+            self._logger.error("SandTable: boot safety: %s", error)
+            self._set_safety_state("failed", error)
+        else:
+            parts = []
+            if result.get("escaped"):
+                parts.append("escaped X{:+.0f} Y{:+.0f} mm".format(result.get("dx", 0), result.get("dy", 0)))
+            parts.append("homed" if result.get("homed") else "not homed")
+            self._set_safety_state("done", ", ".join(parts))
+        for note in result.get("notes") or []:
+            self._logger.warning("SandTable: boot safety: %s", note)
+
+        self._guard_armed = False
+        if self._guard_dropped:
+            self._logger.warning("SandTable: boot safety held back %d motion command(s) from others",
+                                 self._guard_dropped)
+            self._guard_dropped = 0
+        self._safety_ready.set()
+        if self._foreign_paused:
+            self._foreign_paused = False
+            if self._safety_blocking:
+                self._logger.warning("SandTable: leaving the paused print paused: homing failed")
+            elif self._printer.is_paused():
+                self._logger.info("SandTable: boot safety done, resuming the print it paused")
+                self._printer.resume_print()
+
+    def _wait_for_safe_position(self):
+        self._safety_gate_error = None
+        if not self._safety_enabled():
+            return True
+        timeout = self._safety_cfg["homing_timeout"] + self._safety_cfg["settle"] + 180
+        if not _wait_for(self._safety_ready, timeout):
+            self._safety_gate_error = "boot-safety escape + homing did not finish within {}s".format(timeout)
+            return False
+        if self._safety_blocking:
+            self._safety_gate_error = "boot-safety homing failed: {}".format(self._safety_blocking)
+            return False
+        return True
+
+    def _send_and_wait(self, cmd, timeout, epoch):
+        """Send one command and wait for GRBL's answer to *that* command.
+
+        OctoPrint talks to GRBL ping-pong (next line only after the 'ok'), so
+        the first ok/error/ALARM after our line goes out is the answer to it.
+        The tag lets the sending hook recognise our line among everyone else's.
+        """
+        with self._ack_lock:
+            self._ack_seq += 1
+            tag = "{}:{}".format(SAFETY_TAG_PREFIX, self._ack_seq)
+            waiter = {"tag": tag, "armed": False, "barrier": False, "status": None, "line": None,
+                      "event": threading.Event()}
+            self._await = waiter
+        try:
+            self._printer.commands([cmd, SYNC_BARRIER], tags={tag}, force=True)
+            deadline = _now() + timeout
+            while not _wait_for(waiter["event"], 0.5, poll=0.05):
+                if epoch != self._conn_epoch:
+                    return "disconnected", None
+                if _now() >= deadline:
+                    return "timeout", None
+            return waiter["status"], waiter["line"]
+        finally:
+            with self._ack_lock:
+                if self._await is waiter:
+                    self._await = None
+
+    # ---- serial hooks
+    def on_gcode_sending(self, comm_instance, phase, cmd, cmd_type, gcode, subcode=None, tags=None, *args, **kwargs):
+        if not cmd:
+            return None
+        ours = bool(tags) and any(str(t).startswith(SAFETY_TAG_PREFIX) for t in tags)
+        if self._guard_armed and not ours and safety.is_guarded_command(cmd):
+            # Position unknown and/or our escape (relative mode!) in progress:
+            # an absolute move from someone else now could hit the frame. Also
+            # dwells and $20/$21/$22 writes (the Event Manager homing on connect).
+            if self._guard_dropped == 0:
+                self._logger.warning(
+                    "SandTable: boot safety holding back %r (and any further motion) until escape + homing is done",
+                    cmd,
+                )
+            self._guard_dropped += 1
+            return (None,)
+        waiter = self._await
+        if waiter is not None and ours and waiter["tag"] in tags:
+            if waiter["armed"] and cmd.strip().upper() == SYNC_BARRIER:
+                waiter["barrier"] = True
+            waiter["armed"] = True
+        if cmd.strip().upper().startswith("$H"):
+            # Ours is followed by the $G barrier: done = its [GC:...]. Anyone
+            # else's: the first reply, as before.
+            self._homing_inflight = "barrier" if ours else "ok"
+            with self._tracker_lock:
+                self._tracker.on_homing_started(self._safety_cfg["home"], _now())
+            self._persist_if_changed(pin=True)  # a cut-short homing must still escape next boot
+        return None
+
+    def on_gcode_sent(self, comm_instance, phase, cmd, cmd_type, gcode, subcode=None, tags=None, *args, **kwargs):
+        if not cmd:
+            return
+        ours = bool(tags) and any(str(t).startswith(SAFETY_TAG_PREFIX) for t in tags)
+        with self._tracker_lock:
+            changed = self._tracker.feed_line(cmd, _now())
+        if changed:
+            # Our escape/park moves are few and their box is exact: keep it
+            # pinned, so a cut in the middle of the escape still escapes next boot.
+            self._persist_if_changed(pin=True if ours else None)
+
+    def on_gcode_received(self, comm_instance, line, *args, **kwargs):
+        if not line:
+            return line
+        s = line.strip()
+        if s.startswith("$"):
+            m = _GRBL_SETTING_RE.match(s)
+            if m:
+                self._grbl_settings[int(m.group(1))] = m.group(2)
+            return line
+        if s.startswith("[GC:"):
+            waiter = self._await
+            if waiter is not None and waiter["barrier"] and waiter["status"] is None:
+                waiter["status"], waiter["line"] = "ok", "ok"
+                waiter["event"].set()
+            if self._homing_inflight == "barrier":
+                self._resolve_homing(True)
+            return line
+        low = s.lower()
+        if low.startswith("ok"):
+            kind = "ok"
+        elif low.startswith("alarm") or "alarm:" in low:
+            kind = "alarm"
+        elif low.startswith("error") or "error:" in low:
+            kind = "error"
+        else:
+            return line
+
+        waiter = self._await
+        if waiter is not None and waiter["armed"] and waiter["status"] is None and kind != "ok":
+            # error/ALARM after our command went out: that's its answer (a stray
+            # "ok" never is -- completion is the [GC:...] of the barrier).
+            waiter["status"], waiter["line"] = kind, s
+            waiter["event"].set()
+
+        if self._homing_inflight == "ok" or (self._homing_inflight == "barrier" and kind != "ok"):
+            self._resolve_homing(kind == "ok")
+        elif kind == "alarm":
+            m = _ALARM_CODE_RE.search(s)
+            if not (m and m.group(1) == "2"):  # ALARM:2 (soft limit) keeps the position
+                with self._tracker_lock:
+                    self._tracker.on_position_lost()
+                self._persist_if_changed()
+        return line
+
+    def _resolve_homing(self, ok):
+        self._homing_inflight = False
+        with self._tracker_lock:
+            if ok:
+                self._tracker.on_homed(self._safety_cfg["home"])
+            else:
+                self._tracker.on_homing_failed()
+        if ok:
+            self._last_homed_at = time.time()
+        # Homed: back to plain sectors. Failed: the carriage only moved towards
+        # home, so the pinned box still holds it -- keep it for the next boot.
+        self._persist_if_changed(pin=False if ok else None)
+
+    def _safety_status(self):
+        cfg = self._safety_cfg
+        where, dx, dy = self._escape_plan()
+        persister = self._persister
+        with self._tracker_lock:
+            frame_valid = self._tracker.frame_valid
+            box = self._tracker.box()
+        region = safety.region_of(box, cfg["bounds"], cfg["grid"])
+        saved_at = persister.last_saved_at if persister and persister.last_saved_at else self._persisted_saved_at
+        return {
+            "enabled": self._safety_enabled(),
+            "state": self._safety_state,
+            "message": self._safety_message,
+            "region": where,
+            "unknown": safety.is_unknown(region) and safety.known_box(box) is None,
+            "escape": [round(dx, 1), round(dy, 1)],
+            "frame_valid": frame_valid,
+            "last_homed_at": self._last_homed_at,
+            "saved_at": saved_at,
+            "writes": persister.writes if persister else 0,
+            "write_error": persister.last_error if persister else None,
+            "soft_limits": self._grbl_settings.get(20),
+            "hard_limits": self._grbl_settings.get(21),
+            "homing_enabled": self._grbl_settings.get(22),
+            "toggles_soft_limits": 20 in cfg["temp_settings"],
+            "restore_pending": ["${}={}".format(k, v) for k, v in sorted((self._restore_pending or {}).items())],
+            "event_homing": self._event_homing_subscriptions(),
+            "park_enabled": bool(self._settings.get_boolean(["park_enabled"])),
+            "park_margin": cfg["park_margin"],
+            "park_last": self._park_last[1] if self._park_last else None,
+            "park_last_at": self._park_last[0] if self._park_last else None,
+            "notes": list((self._safety_last or {}).get("notes") or []),
+        }
+
+    def _event_homing_subscriptions(self):
+        """Names of OctoPrint Event Manager subscriptions that send guarded
+        commands on Connected -- on this table: homing1..4 = G04P20., $21=1,
+        $H, $21=0. While boot safety runs they are held back; with boot safety
+        off they still home the table as before."""
+        try:
+            if self._settings.global_get(["events", "enabled"]) is False:
+                return []
+            subs = self._settings.global_get(["events", "subscriptions"]) or []
+        except Exception:
+            return []
+        names = []
+        for i, sub in enumerate(subs):
+            if not isinstance(sub, dict) or sub.get("enabled", True) is False:
+                continue
+            if sub.get("type") != "gcode":
+                continue
+            ev = sub.get("event")
+            if "Connected" not in (ev if isinstance(ev, list) else [ev]):
+                continue
+            cmd = sub.get("command")
+            cmds = cmd if isinstance(cmd, list) else str(cmd or "").split(",")
+            if any(safety.is_guarded_command(c) for c in cmds):
+                names.append(str(sub.get("name") or "subscription {}".format(i + 1)))
+        return names
+
     # --------------------------------------------------------------- helpers
     def _pause_between(self, seconds):
         """Wait between the end of a draw and the next eraser / power-off.
@@ -490,8 +1335,8 @@ class SandTablePlugin(
         with self._lock:
             self._pausing = True
         self._logger.info("SandTable: pausing %ds after draw", seconds)
-        deadline = time.time() + seconds
-        while time.time() < deadline:
+        deadline = _now() + seconds
+        while _now() < deadline:
             with self._lock:
                 if not self._running or self._skip:
                     break
@@ -509,13 +1354,26 @@ class SandTablePlugin(
         printer to hold the Operational state continuously for _idle_stable_secs
         before starting the next file, which in practice means GRBL's motion
         buffer is truly empty and the first G1 command won't time out.
+
+        With boot safety on, first waits for the post-reset escape + homing:
+        OctoPrint reports Operational while GRBL is homing, and the reconnect
+        below would reset the controller mid-homing.
         """
-        deadline = time.time() + timeout
-        reconnect_at = time.time() + 20
+        if not self._wait_for_safe_position():
+            return False
+        stuck_after = self._stuck_reconnect_after()
+        start = _now()
+        deadline = start + max(timeout, stuck_after + 30.0)
+        reconnect_at = start + stuck_after
         reconnected = False
         idle_since = None
+        if stuck_after > 25:
+            self._logger.info(
+                "SandTable: GRBL may still be drawing queued moves; waiting up to %ds before treating it as stuck",
+                stuck_after,
+            )
 
-        while time.time() < deadline:
+        while _now() < deadline:
             is_ready = (
                 self._printer.is_operational()
                 and not self._printer.is_printing()
@@ -523,19 +1381,20 @@ class SandTablePlugin(
             )
             if is_ready:
                 if idle_since is None:
-                    idle_since = time.time()
-                elif time.time() - idle_since >= _idle_stable_secs:
+                    idle_since = _now()
+                elif _now() - idle_since >= _idle_stable_secs:
                     return True  # GRBL held Idle for _idle_stable_secs → buffer empty
             else:
                 idle_since = None  # dropped out of Idle — reset the stability timer
 
             # If the printer is stuck (e.g. OctoPrint in "Finishing" because
             # GRBL stopped responding at end-of-job), one reconnect resets it.
-            if not reconnected and time.time() >= reconnect_at:
+            if not reconnected and _now() >= reconnect_at:
                 reconnected = True
                 self._logger.warning(
-                    "SandTable: printer not ready after 20s; reconnecting to clear stuck state"
+                    "SandTable: printer not ready after %ds; reconnecting to clear stuck state", stuck_after
                 )
+                self._invalidate_position("stuck-state reconnect")
                 try:
                     self._printer.disconnect()
                     time.sleep(2)
@@ -543,8 +1402,26 @@ class SandTablePlugin(
                     time.sleep(8)
                 except Exception:
                     self._logger.exception("SandTable: reconnect attempt failed")
+                # The reconnect reset the controller: wait for its escape + homing
+                # (settle + escape + $H is ~90 s), then give readiness a fresh timeout.
+                if not self._wait_for_safe_position():
+                    return False
+                deadline = _now() + timeout
+                idle_since = None
             time.sleep(0.5)
         return False
+
+    def _stuck_reconnect_after(self):
+        """Seconds of "not ready" before _wait_ready treats GRBL as frozen.
+
+        A fixed 20 s was wrong: after the last line of a file GRBL can keep
+        drawing its ~15 queued moves for minutes (OctoPrint shows "Finishing"),
+        and the reconnect reset the Arduino mid-sweep (2026-12-03: ~2 min of
+        eraser sweeps still queued). Now: 20 s + 1.5x the realistic time the
+        queued moves take."""
+        with self._tracker_lock:
+            queued = self._tracker.queued_motion_seconds(_now())
+        return 20.0 + 1.5 * queued
 
     def _is_our_print(self, payload):
         if not self._current_path:
@@ -592,6 +1469,8 @@ class SandTablePlugin(
             "test_plug": ["state"],
             "simulate_complete": [],
             "power_off_now": [],
+            "safety_run": [],
+            "park_now": [],
         }
 
     def on_api_command(self, command, data):
@@ -626,6 +1505,21 @@ class SandTablePlugin(
         if command in ("simulate_complete", "power_off_now"):
             self._run_bg(self._power_off_sequence)
             return flask.jsonify(ok=True, message="Power-off sequence triggered", status=self._status())
+        if command == "safety_run":
+            # Manual test of the boot-safety sequence; allowed even while the
+            # automatic one is disabled, so it can be tried before turning it on.
+            if self._running or self._printer.is_printing():
+                return flask.jsonify(ok=False, message="Stop the cycle / print first", status=self._status())
+            if not self._printer.is_operational():
+                return flask.jsonify(ok=False, message="Table not connected", status=self._status())
+            if not self._start_safety_sequence("manual", settle=0.0):
+                return flask.jsonify(ok=False, message="Boot safety already running", status=self._status())
+            return flask.jsonify(ok=True, message="Escape + homing started", status=self._status())
+        if command == "park_now":
+            if self._running or self._printer.is_printing():
+                return flask.jsonify(ok=False, message="Stop the cycle / print first", status=self._status())
+            self._run_bg(self.park_for_power_off)
+            return flask.jsonify(ok=True, message="Parking (see the Boot safety section)", status=self._status())
         return flask.jsonify(ok=False, message="Unknown command")
 
     def on_api_get(self, request):
@@ -657,7 +1551,10 @@ class SandTablePlugin(
             "draw_count": len(draw_pool),
             "dry_run": self._settings.get_boolean(["dry_run"]),
             "last_error": err,
+            "poweroff": self._poweroff_status,
+            "poweroff_after_reboot": bool(self._poweroff_after_reboot),
             "plug_types": list(PLUG_TYPES),
+            "safety": self._safety_status(),
         }
 
     def get_status(self):
@@ -678,6 +1575,41 @@ class SandTablePlugin(
                 "pip": "https://github.com/montateoo/OctoPrint-SandTable/archive/{target_version}.zip",
             }
         }
+
+
+class _SafetyIO(object):
+    """What safety.run_recovery needs from the plugin (kept tiny so the
+    sequence logic itself is unit-tested against a fake)."""
+
+    def __init__(self, plugin, epoch):
+        self._p = plugin
+        self._epoch = epoch
+
+    def send(self, cmd, timeout):
+        status, line = self._p._send_and_wait(cmd, timeout, self._epoch)
+        self._p._logger.debug("SandTable: boot safety: %r -> %s %s", cmd, status, line or "")
+        m = _SETTING_CMD_RE.match(cmd.strip())
+        if m and status == "ok":  # keep the cached $$ in step with what we just wrote
+            self._p._grbl_settings[int(m.group(1))] = m.group(2)
+        return status, line
+
+    def save_restore(self, restore):
+        self._p._save_pending_restore(restore)
+
+    def soft_reset(self):
+        self._p._printer.commands("\x18", force=True)
+        time.sleep(2.0)
+
+    def grbl_setting(self, num):
+        return self._p._grbl_settings.get(num)
+
+    def motion_settled(self):
+        with self._p._tracker_lock:
+            self._p._tracker.mark_idle()
+        self._p._persist_if_changed(pin=True)  # the escape has arrived: pin its (smaller) end box
+
+    def log(self, level, msg):
+        getattr(self._p._logger, level, self._p._logger.info)("SandTable: boot safety: %s", msg)
 
 
 def _collect_gcode(entries, out):
@@ -702,7 +1634,13 @@ def __plugin_load__():
 
     global __plugin_hooks__
     __plugin_hooks__ = {
-        "octoprint.plugin.softwareupdate.check_config": __plugin_implementation__.get_update_information
+        "octoprint.plugin.softwareupdate.check_config": __plugin_implementation__.get_update_information,
+        # Boot safety. Low order numbers run first: we want GRBL's raw replies
+        # (before any other plugin rewrites them) and the last word on what
+        # gets sent while the escape + homing owns the machine.
+        "octoprint.comm.protocol.gcode.sending": (__plugin_implementation__.on_gcode_sending, 1),
+        "octoprint.comm.protocol.gcode.sent": __plugin_implementation__.on_gcode_sent,
+        "octoprint.comm.protocol.gcode.received": (__plugin_implementation__.on_gcode_received, 1),
     }
 
     # Exposed so octoprint-googlehome can read status / trigger skip in-process,
@@ -712,4 +1650,5 @@ def __plugin_load__():
     __plugin_helpers__ = dict(
         get_status=__plugin_implementation__.get_status,
         skip_current=__plugin_implementation__.skip_current,
+        park_for_power_off=__plugin_implementation__.park_for_power_off,
     )

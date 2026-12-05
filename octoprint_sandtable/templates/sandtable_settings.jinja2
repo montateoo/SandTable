@@ -120,10 +120,131 @@
     </div>
 
     <div class="control-group">
+        <label class="control-label">{{ _('Plug unreachable') }}</label>
+        <div class="controls">
+            {{ _('Keep retrying the power-off for') }}
+            <input type="number" min="0" class="input-mini" data-bind="value: settings.plugins.sandtable.poweroff_retry_minutes"> {{ _('min') }}
+            <label class="checkbox">
+                <input type="checkbox" data-bind="checked: settings.plugins.sandtable.poweroff_reboot_on_failure">
+                {{ _('Then reboot the Pi once and try again (a reboot resets a hung Wi-Fi chip)') }}
+            </label>
+            <span class="help-block">{{ _('After the reboot the table homes and powers off; it does not start a new cycle. If the plug is still unreachable it stays on and shows the error.') }}</span>
+        </div>
+    </div>
+
+    <div class="control-group">
         <label class="control-label">{{ _('Startup delay (s)') }}</label>
         <div class="controls">
             <input type="number" min="0" class="input-mini" data-bind="value: settings.plugins.sandtable.startup_delay_seconds">
             <span class="help-block">{{ _('Wait this long after the printer is connected before auto-starting on boot.') }}</span>
+        </div>
+    </div>
+
+    <hr>
+    <h4>{{ _('Boot safety (blackout recovery)') }}</h4>
+    <p class="muted">
+        {{ _('The sector the carriage is in is saved to the SD card every time it changes. After every power-on, blackout or reconnect the plugin first moves the carriage away from the nearest edges, towards the centre, and only then runs homing. Until that is done nothing else may move the carriage and the cycle waits.') }}
+    </p>
+
+    <div class="control-group">
+        <label class="control-label">{{ _('Enabled') }}</label>
+        <div class="controls">
+            <label class="checkbox">
+                <input type="checkbox" data-bind="checked: settings.plugins.sandtable.safety_enabled">
+                {{ _('Escape + home automatically after every controller reset') }}
+            </label>
+            <span class="help-block">{{ _('This plugin then does the homing. The Event Manager homing on "Connected" (homing1–4: G04P20. / $21=1 / $H / $21=0) can stay: while boot safety runs it is held back, and with boot safety off it homes the table as before.') }}</span>
+        </div>
+    </div>
+
+    <div class="control-group">
+        <label class="control-label">{{ _('Settle after connect (s)') }}</label>
+        <div class="controls">
+            <input type="number" min="3" class="input-mini" data-bind="value: settings.plugins.sandtable.safety_settle_seconds">
+            <span class="help-block">{{ _('Wait this long after the controller connects before starting (replaces the Event Manager G04P20. dwell).') }}</span>
+        </div>
+    </div>
+
+    <div class="control-group">
+        <label class="control-label">{{ _('GRBL limits during the sequence') }}</label>
+        <div class="controls">
+            <label class="checkbox">
+                <input type="checkbox" data-bind="checked: settings.plugins.sandtable.safety_soft_limits_off">
+                {{ _('Soft limits off ($20=0) during the escape, back on after homing') }}
+            </label>
+            <label class="checkbox">
+                <input type="checkbox" data-bind="checked: settings.plugins.sandtable.safety_hard_limits_on">
+                {{ _('Hard limits on ($21=1) right before homing, back off after (the old Event Manager sequence)') }}
+            </label>
+            <span class="help-block">{{ _('Before homing GRBL thinks it is at 0,0, so with soft limits on it refuses any escape towards X/Y 0. Each setting is put back only if it was changed. The originals are saved first, so a blackout in the middle is fixed at the next connect.') }}</span>
+        </div>
+    </div>
+
+    <div class="control-group">
+        <label class="control-label">{{ _('Sectors') }}</label>
+        <div class="controls">
+            <select class="input-medium" data-bind="value: settings.plugins.sandtable.safety_grid">
+                <option value="2">{{ _('2 × 2 (quadrants)') }}</option>
+                <option value="3">3 × 3</option>
+                <option value="4">4 × 4</option>
+            </select>
+            <span class="help-block">{{ _('More sectors means a smarter escape in edge cases, and a few more writes.') }}</span>
+        </div>
+    </div>
+
+    <div class="control-group">
+        <label class="control-label">{{ _('Work area X / Y (mm)') }}</label>
+        <div class="controls">
+            X <input type="number" class="input-mini" data-bind="value: settings.plugins.sandtable.table_min_x"> &ndash;
+            <input type="number" class="input-mini" data-bind="value: settings.plugins.sandtable.table_max_x">
+            &nbsp; Y <input type="number" class="input-mini" data-bind="value: settings.plugins.sandtable.table_min_y"> &ndash;
+            <input type="number" class="input-mini" data-bind="value: settings.plugins.sandtable.table_max_y">
+            <span class="help-block">{{ _('In G-code coordinates, the same frame the drawings use (calibrated bed: 0–370 × 0–400).') }}</span>
+        </div>
+    </div>
+
+    <div class="control-group">
+        <label class="control-label">{{ _('Escape speed (mm/min)') }}</label>
+        <div class="controls">
+            <input type="number" min="100" class="input-mini" data-bind="value: settings.plugins.sandtable.safety_escape_feedrate">
+        </div>
+    </div>
+
+    <div class="control-group">
+        <label class="control-label">{{ _('Homing command / timeout (s)') }}</label>
+        <div class="controls">
+            <input type="text" class="input-mini" data-bind="value: settings.plugins.sandtable.safety_homing_command">
+            <input type="number" min="10" class="input-mini" data-bind="value: settings.plugins.sandtable.safety_homing_timeout">
+            <span class="help-block">{{ _('GRBL: $H. Leave the command empty to only escape, without homing.') }}</span>
+        </div>
+    </div>
+
+    <div class="control-group">
+        <label class="control-label">{{ _('Position after homing X / Y') }}</label>
+        <div class="controls">
+            <input type="text" class="input-mini" placeholder="?" data-bind="value: settings.plugins.sandtable.safety_home_x">
+            <input type="text" class="input-mini" placeholder="?" data-bind="value: settings.plugins.sandtable.safety_home_y">
+            <span class="help-block">{{ _('The G-code X/Y the carriage is at right after homing (this table: 0 / 0). Blank = unknown: a blackout in the first seconds after a homing then just homes, without escaping.') }}</span>
+        </div>
+    </div>
+
+    <div class="control-group">
+        <label class="control-label">{{ _('Park before power-off') }}</label>
+        <div class="controls">
+            <label class="checkbox">
+                <input type="checkbox" data-bind="checked: settings.plugins.sandtable.park_enabled">
+                {{ _('Before a scheduled power-off, move the carriage away from any edge closer than') }}
+            </label>
+            <input type="number" min="0" class="input-mini" data-bind="value: settings.plugins.sandtable.park_margin"> mm
+            <span class="help-block">{{ _('Only the axis that is too close moves, and only as far as needed (every move draws in the sand). Needs the table homed since the last reset. Also used by F1 Sisyphus before its power-off.') }}</span>
+        </div>
+    </div>
+
+    <div class="control-group">
+        <label class="control-label">{{ _('Moves in flight') }}</label>
+        <div class="controls">
+            <input type="number" min="18" class="input-mini" data-bind="value: settings.plugins.sandtable.safety_window_moves">
+            <span class="help-block">{{ _('How many sent moves GRBL may still be executing (planner + serial buffer). 32 is safe for GRBL on an Arduino Uno. Restart OctoPrint after changing it.') }}</span>
         </div>
     </div>
 

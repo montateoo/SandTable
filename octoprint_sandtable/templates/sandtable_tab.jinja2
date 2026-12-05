@@ -14,6 +14,7 @@
             <tr><th>{{ _('Pool sizes') }}</th><td><span data-bind="text: eraserCount"></span> {{ _('erasers') }} / <span data-bind="text: drawCount"></span> {{ _('draws') }}</td></tr>
         </table>
         <div class="text-error" data-bind="visible: lastError(), text: lastError"></div>
+        <div class="muted" data-bind="visible: powerOff()">{{ _('Power-off:') }} <span data-bind="text: powerOff"></span></div>
     </div>
 
     <div class="btn-group">
@@ -21,6 +22,28 @@
         <button class="btn" data-bind="click: stop, enable: running()"><i class="fa fa-stop"></i> {{ _('Stop') }}</button>
         <button class="btn" data-bind="click: skip, enable: running()"><i class="fa fa-step-forward"></i> {{ _('Skip current') }}</button>
         <button class="btn" data-bind="click: refresh"><i class="fa fa-refresh"></i> {{ _('Refresh') }}</button>
+    </div>
+
+    <hr>
+    <h4>{{ _('Boot safety (blackout recovery)') }}</h4>
+    <p class="muted">{{ _('After every power-on or reconnect: move away from the nearest edges, then home.') }}</p>
+    <div class="alert alert-error" data-bind="visible: safetyState() === 'failed', text: safetyMessage" style="display:none;"></div>
+    <table class="table table-condensed sandtable-kv">
+        <tr><th>{{ _('Status') }}</th><td data-bind="text: safetyStateText"></td></tr>
+        <tr><th>{{ _('Saved sector') }}</th><td data-bind="text: safetyRegion"></td></tr>
+        <tr><th>{{ _('Escape on next boot') }}</th><td data-bind="text: safetyEscapeText"></td></tr>
+        <tr><th>{{ _('Last homing') }}</th><td data-bind="text: safetyLastHomedText"></td></tr>
+        <tr><th>{{ _('Sector writes') }}</th><td><span data-bind="text: safetyWrites"></span> {{ _('since OctoPrint started') }} <span class="text-error" data-bind="visible: safetyWriteError(), text: safetyWriteError"></span></td></tr>
+        <tr data-bind="visible: safetySoftLimits() === '1' && !safetyTogglesSoftLimits()"><th>{{ _('Warning') }}</th><td class="text-warning">{{ _('GRBL soft limits are on ($20=1) and "Soft limits off during the escape" is unticked: before homing GRBL may refuse an escape towards X/Y 0.') }}</td></tr>
+        <tr data-bind="visible: safetyHomingEnabled() === '0'"><th>{{ _('Warning') }}</th><td class="text-error">{{ _('GRBL homing is disabled ($22=0).') }}</td></tr>
+        <tr data-bind="visible: safetyRestorePending().length"><th>{{ _('Warning') }}</th><td class="text-error">{{ _('GRBL settings still to put back (interrupted run):') }} <span data-bind="text: safetyRestorePending().join(', ')"></span> &mdash; {{ _('done automatically at the next connect.') }}</td></tr>
+        <tr data-bind="visible: safetyEventHoming().length"><th>{{ _('Event Manager') }}</th><td class="muted">{{ _('Homing on connect') }} (<span data-bind="text: safetyEventHoming().join(', ')"></span>): <span data-bind="text: safetyEnabled() ? 'held back while boot safety runs (it does the homing itself).' : 'this is what homes the table while boot safety is off.'"></span></td></tr>
+        <tr><th>{{ _('Park before power-off') }}</th><td data-bind="text: parkText"></td></tr>
+    </table>
+    <ul class="muted" data-bind="foreach: safetyNotes"><li data-bind="text: $data"></li></ul>
+    <div class="btn-group">
+        <button class="btn" data-bind="click: runSafety, enable: !running() && safetyState() !== 'running'"><i class="fa fa-crosshairs"></i> {{ _('Escape + home now') }}</button>
+        <button class="btn" data-bind="click: parkNow, enable: !running() && safetyState() !== 'running'"><i class="fa fa-compress"></i> {{ _('Park away from the edges now') }}</button>
     </div>
 
     <hr>
