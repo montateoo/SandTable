@@ -72,10 +72,13 @@ class OpenF1Client(object):
         return self._get("race_control", params=params)
 
     def get_upcoming_race(self, after_utc):
-        """The earliest Race session starting strictly after after_utc, or
-        None if no future race is in the published calendar yet."""
+        """The earliest non-cancelled Race session starting strictly after
+        after_utc, or None if no future race is in the published calendar yet."""
         sessions = self.get_sessions(session_name="Race") or []
-        candidates = [s for s in sessions if _session_date(s) and _session_date(s) > after_utc]
+        candidates = [
+            s for s in sessions
+            if _session_date(s) and _session_date(s) > after_utc and not s.get("is_cancelled")
+        ]
         if not candidates:
             return None
         return min(candidates, key=_session_date)

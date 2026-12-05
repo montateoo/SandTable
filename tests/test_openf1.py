@@ -122,3 +122,10 @@ def test_get_latest_past_race_at_circuit_picks_most_recent_past_session(fake_req
 def test_get_latest_past_race_at_circuit_returns_none_when_no_past_sessions(fake_requests):
     fake_requests.json_to_return = [_session(1, "2027-01-01T13:00:00Z")]
     assert openf1.OpenF1Client().get_latest_past_race_at_circuit(19, NOW) is None
+
+
+def test_get_upcoming_race_skips_cancelled_sessions(fake_requests):
+    cancelled = _session(2, "2026-07-01T13:00:00Z")
+    cancelled["is_cancelled"] = True
+    fake_requests.json_to_return = [cancelled, _session(3, "2026-08-01T13:00:00Z")]
+    assert openf1.OpenF1Client().get_upcoming_race(NOW)["session_key"] == 3

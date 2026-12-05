@@ -16,6 +16,7 @@
                 <td><span data-bind="text: lastTrackX"></span>, <span data-bind="text: lastTrackY"></span></td>
             </tr>
             <tr><th>{{ _('Next scheduled wake') }}</th><td data-bind="text: nextRaceLabel"></td></tr>
+            <tr><th>{{ _('Live bridge') }}</th><td><span data-bind="text: bridgeLabel, css: { 'text-error': bridgeProblem }"></span></td></tr>
         </table>
         <div class="text-error" data-bind="visible: lastError(), text: lastError"></div>
     </div>
@@ -34,6 +35,7 @@
         <button class="btn btn-warning" data-bind="click: testOff"><i class="fa fa-power-off"></i> {{ _('Plug OFF') }}</button>
         <button class="btn" data-bind="click: simulateComplete"><i class="fa fa-flask"></i> {{ _('Simulate race-complete') }}</button>
         <button class="btn" data-bind="click: rescheduleNow"><i class="fa fa-calendar"></i> {{ _('Reschedule now') }}</button>
+        <button class="btn" data-bind="click: bridgeCheck"><i class="fa fa-plug"></i> {{ _('Check bridge') }}</button>
     </div>
 
     <div class="f1sisyphus-message text-info" data-bind="visible: message(), text: message" style="margin-top:10px;"></div>

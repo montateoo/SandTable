@@ -18,6 +18,7 @@ $(function () {
         self.lastError = ko.observable("");
         self.nextScheduledRace = ko.observable(null);
         self.message = ko.observable("");
+        self.bridge = ko.observable(null);
 
         self.running = ko.pureComputed(function () {
             return self.phase() !== "idle";
@@ -52,6 +53,23 @@ $(function () {
             return bits.length ? bits.join(" — ") : "—";
         });
 
+        self.bridgeProblem = ko.pureComputed(function () {
+            var b = self.bridge();
+            return !!b && (b.state === "unreachable" || !(b.token && b.token.valid));
+        });
+
+        self.bridgeLabel = ko.pureComputed(function () {
+            var b = self.bridge();
+            if (!b) { return "—"; }
+            if (b.state === "unreachable") { return "unreachable (" + (b.last_error || "") + ")"; }
+            var t = b.token || {};
+            var tok = t.valid ? "F1TV token valid until " + (t.expires || "?").substring(0, 16).replace("T", " ") + " UTC"
+                              : "F1TV token " + (t.present ? "EXPIRED" : "MISSING") + " — log in again";
+            var bits = [b.state + (b.connected ? ", connected" : ""), tok];
+            if (b.last_error && t.valid) { bits.push(b.last_error); }
+            return bits.join(" · ");
+        });
+
         self.fromResponse = function (data) {
             if (!data) {
                 return;
@@ -66,6 +84,7 @@ $(function () {
             self.dryRun(!!data.dry_run);
             self.lastError(data.last_error || "");
             self.nextScheduledRace(data.next_scheduled_race || null);
+            self.bridge(data.bridge || null);
         };
 
         self.refresh = function () {
@@ -98,6 +117,7 @@ $(function () {
             }
         };
         self.rescheduleNow = function () { self.command("reschedule_now"); };
+        self.bridgeCheck = function () { self.command("bridge", { action: "status" }); };
 
         self.onStartupComplete = function () { self.refresh(); };
         self.onAfterTabChange = function (current) {

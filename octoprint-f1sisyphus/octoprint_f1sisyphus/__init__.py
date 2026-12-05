@@ -21,6 +21,7 @@ import threading
 import time
 
 import flask
+import requests
 
 import octoprint.filemanager.util
 import octoprint.plugin
@@ -50,7 +51,18 @@ from .shelly import ShellyError
 # detection in _poll_position works regardless.
 CIRCUIT_LAP_COUNTS = {
     19: 71,  # Austria (Red Bull Ring) -- used throughout this plugin's replay testing
+    4: 70,   # Hungary (Hungaroring) -- next race as of 2026-07-19, confirmed via OpenF1
+    70: 58,  # Abu Dhabi (Yas Marina) -- circuit_key confirmed via OpenF1 2026-12-05
 }
+
+PUBLIC_OPENF1 = "https://api.openf1.org/v1"
+
+# The Pi has no RTC: after boot its clock is fake-hwclock's last save until NTP
+# steps it ~1 min later. The schedule keeper waits this long before its first
+# run, and also refuses to run while the Pi's clock disagrees with the Shelly's
+# (always on, NTP-synced) by more than CLOCK_TOLERANCE_SECONDS.
+SCHEDULE_FIRST_CHECK_SECONDS = 180
+CLOCK_TOLERANCE_SECONDS = 300
 
 # OpenF1 race_control `flag` values (category="Flag") mapped to nanoled's
 # SOLID:<name> colors. BLUE (let-a-leader-past) is informational, not a
@@ -89,16 +101,38 @@ class F1SisyphusPlugin(
         self._last_error = None
         self._next_scheduled_race = None
         self._openf1 = None
+        self._location_openf1 = None
+        self._replay_running = False
+        self._replay_path = None
         self._nano_helpers = None
         self._flag_poll_tick = 0
         self._last_seen_flag_date = None
         self._last_led_color = None
         self._last_lap_lit = False
+        self._bridge_status = None
+        self._wait_deadline = None
+        self._keeper_lock = threading.Lock()
+        self._keeper_started = False
 
     def _get_openf1(self):
         if self._openf1 is None:
             self._openf1 = OpenF1Client(api_base=self._settings.get(["api_base"]))
         return self._openf1
+
+    def _get_location_client(self):
+        """get_location() specifically needs to go through the local live
+        bridge (f1sisyphus_location_bridge.py) instead of real OpenF1, since
+        OpenF1's /location is paywalled during live 2026 sessions -- every
+        other call (schedule lookups, race_control, etc.) stays on the
+        normal client via _get_openf1(). Falls back to the normal client
+        when live_location_api_base isn't configured, so this is a no-op
+        until the bridge is actually set up."""
+        base = (self._settings.get(["live_location_api_base"]) or "").strip()
+        if not base:
+            return self._get_openf1()
+        if self._location_openf1 is None:
+            self._location_openf1 = OpenF1Client(api_base=base)
+        return self._location_openf1
 
     def _get_nano(self):
         """Returns the nanoled plugin's exposed helper methods (set_pattern,
@@ -152,6 +186,19 @@ class F1SisyphusPlugin(
             shelly_schedule_id=None,
             nano_f1_lights_enabled=False,
             flag_poll_every_ticks=5,
+            # Live bridge (f1sisyphus_location_bridge.py) on the always-on home
+            # server: dormant until /activate at wake, back to dormant via /sleep.
+            bridge_host="",
+            bridge_http_port=8081,
+            bridge_active_hours=5,
+            live_location_api_base="",
+            # WAIT_FOR_LIVE gives up this long after the scheduled race start
+            # (or after the fallback when the start time is unknown).
+            wait_for_live_grace_minutes=150,
+            wait_for_live_fallback_minutes=240,
+            schedule_check_interval_hours=6,
+            next_race_cache={},
+            replay_target_points=3000,
         )
 
     def get_settings_restricted_paths(self):
@@ -161,6 +208,7 @@ class F1SisyphusPlugin(
         octoprint.plugin.SettingsPlugin.on_settings_save(self, data)
         with self._lock:
             self._openf1 = None  # force re-init with the new api_base on next use
+            self._location_openf1 = None
 
     # -------------------------------------------------------------- templates
     def get_assets(self):
@@ -175,20 +223,67 @@ class F1SisyphusPlugin(
     # ----------------------------------------------------------------- events
     def on_after_startup(self):
         self._logger.info("F1 Sisyphus Tracker started")
+        if not self._keeper_started:
+            self._keeper_started = True
+            t = threading.Thread(target=self._schedule_keeper_loop, name="f1sisyphus-schedule")
+            t.daemon = True
+            t.start()
+
+    def _schedule_keeper_loop(self):
+        """Self-healing schedule: on every boot (the Pi runs twice a day for
+        SandTable) and every few hours while up, make sure the Shelly's F1 job
+        points at the next race. Before this, the job was only moved at the end
+        of a completed race, so one race that never completed (July 26: expired
+        F1TV token -> stuck in WAIT_FOR_LIVE) froze the schedule for months.
+        time.sleep, not a Timer: Python 3.7 timers follow wall-clock steps."""
+        time.sleep(SCHEDULE_FIRST_CHECK_SECONDS)
+        while True:
+            retry = False
+            if self._settings.get_boolean(["enabled"]):
+                try:
+                    retry = self._ensure_next_race_schedule(reason="periodic") is False
+                except (OpenF1Error, ShellyError) as exc:
+                    self._logger.warning("F1Sisyphus: schedule check failed, will retry: %s", exc)
+                    retry = True
+                except Exception:
+                    self._logger.exception("F1Sisyphus: schedule check crashed")
+                    retry = True
+                self._refresh_bridge_status()
+            hours = self._settings.get_float(["schedule_check_interval_hours"]) or 6.0
+            time.sleep(600 if retry else max(0.5, hours) * 3600)
 
     def on_event(self, event, payload):
         if event == Events.PRINT_DONE:
             with self._lock:
                 phase = self._phase
+                replay_path = self._replay_path
             if phase == race.PHASE_DRAW_CIRCUIT and self._is_our_print(payload):
                 self._run_bg(self._enter_wait_for_live)
+            elif replay_path and self._print_matches(payload, replay_path):
+                with self._lock:
+                    self._replay_running = False
+                    self._replay_path = None
+                self._logger.info("F1Sisyphus: replay finished")
+        elif event in (Events.PRINT_CANCELLED, Events.PRINT_FAILED):
+            with self._lock:
+                replay_path = self._replay_path
+            if replay_path and self._print_matches(payload, replay_path):
+                with self._lock:
+                    self._replay_running = False
+                    self._replay_path = None
+                self._logger.info("F1Sisyphus: replay stopped (%s)", event)
         elif event in (Events.DISCONNECTED, Events.ERROR):
             with self._lock:
                 phase = self._phase
                 self._phase = race.PHASE_IDLE
+                replay_was_running = self._replay_running
+                self._replay_running = False
+                self._replay_path = None
             if phase != race.PHASE_IDLE:
                 self._cancel_timers()
                 self._stop_with_error("printer event: {}".format(event))
+            elif replay_was_running:
+                self._logger.warning("F1Sisyphus: replay interrupted by printer event: %s", event)
 
     # ------------------------------------------------------------- public ops
     def start_race_cycle(self):
@@ -215,6 +310,7 @@ class F1SisyphusPlugin(
         self._cancel_timers()
         if self._printer.is_printing():
             self._printer.cancel_print()
+        self._run_bg(self._sleep_bridge)
         self._logger.info("F1Sisyphus: cycle stopped by request")
 
     def _cancel_timers(self):
@@ -235,6 +331,7 @@ class F1SisyphusPlugin(
 
     # ---------------------------------------------- phase 1: IDLE -> DRAW_CIRCUIT
     def _begin_draw_circuit(self):
+        self._activate_bridge()
         now_utc = datetime.datetime.now(datetime.timezone.utc)
         circuit_key_override = self._settings.get(["circuit_key_override"])
         session_key_override = self._settings.get(["session_key"])
@@ -246,6 +343,12 @@ class F1SisyphusPlugin(
         except OpenF1Error as exc:
             self._logger.warning("F1Sisyphus: could not look up the upcoming race: %s", exc)
             next_race = None
+        if next_race is None:
+            # OpenF1 may be locked/rate-limited on race day: fall back to the
+            # race the schedule keeper looked up (and woke us for) beforehand.
+            next_race = self._cached_race_for(now_utc)
+            if next_race:
+                self._logger.info("F1Sisyphus: using the cached race %s", next_race.get("country_name"))
 
         upcoming = dict(next_race) if next_race else {}
         if circuit_key_override:
@@ -275,6 +378,153 @@ class F1SisyphusPlugin(
             self._current_circuit_path = path
         self._logger.info("F1Sisyphus: printing circuit outline %s", path)
         self._printer.select_file(path, False, printAfterSelect=True)
+
+    # ------------------------------------------------------------- race replay
+    def start_replay(self, session_key=None, driver_number=None, target_points=None):
+        """Draws a completed session's full driven path (not the live-tracking
+        state machine -- this is independent of race.py's phases entirely, a
+        one-shot "trace this session's recorded position data" action, same
+        spirit as circuit drawing but from the whole race instead of one lap).
+        Downsamples before drawing: a full ~1.5-2h session at OpenF1's ~4Hz
+        location sampling is 20-30k points, which would take unreasonably
+        long to physically draw un-decimated."""
+        with self._lock:
+            if self._replay_running:
+                return False, "Replay already running"
+            if not self._printer.is_operational():
+                return False, "Printer/table is not connected"
+            if self._printer.is_printing():
+                return False, "Refusing to start: a real print job is active"
+            self._replay_running = True
+        session_key = session_key if session_key is not None else self._settings.get(["session_key"])
+        if driver_number is None:
+            driver_number = self._settings.get_int(["driver_number"])
+        if target_points is None:
+            target_points = self._settings.get_int(["replay_target_points"]) or 3000
+        self._run_bg(self._do_replay, session_key, driver_number, target_points)
+        return True, "Replay started"
+
+    def _do_replay(self, session_key, driver_number, target_points):
+        try:
+            path = self._build_replay_gcode(session_key, driver_number, target_points)
+        except (CircuitError, OpenF1Error) as exc:
+            with self._lock:
+                self._replay_running = False
+                self._last_error = "replay failed: {}".format(exc)
+            self._logger.warning("F1Sisyphus: replay failed: %s", exc)
+            return
+        with self._lock:
+            self._replay_path = path
+        self._logger.info("F1Sisyphus: printing race replay %s", path)
+        self._printer.select_file(path, False, printAfterSelect=True)
+
+    def _build_replay_gcode(self, session_key, driver_number, target_points):
+        points = self._get_openf1().get_location(session_key, driver_number) or []
+        if not points:
+            raise CircuitError(
+                "No location points found for session_key={!r} driver_number={!r}".format(
+                    session_key, driver_number
+                )
+            )
+        points.sort(key=lambda p: p.get("date", ""))
+
+        stride = max(1, len(points) // target_points)
+        sampled = points[::stride]
+
+        bounds = circuit.compute_bounds(sampled)
+        if bounds is None:
+            raise CircuitError("Replay points have no x/y data for session_key={!r}".format(session_key))
+
+        table_bounds = (
+            float(self._settings.get(["table_min_x"])),
+            float(self._settings.get(["table_max_x"])),
+            float(self._settings.get(["table_min_y"])),
+            float(self._settings.get(["table_max_y"])),
+        )
+        transform_fn = circuit.make_transform(
+            bounds, *table_bounds,
+            float(self._settings.get(["margin"])),
+            self._settings.get_boolean(["flip_x"]),
+            self._settings.get_boolean(["flip_y"]),
+        )
+        feedrate = int(self._settings.get(["feedrate"]))
+        gcode_text = circuit.points_to_gcode(sampled, transform_fn, feedrate, closed_loop=False)
+
+        rel_path = "replays/{}_{}.gcode".format(session_key, driver_number)
+        self._file_manager.add_file(
+            "local",
+            rel_path,
+            octoprint.filemanager.util.StreamWrapper(
+                os.path.basename(rel_path), io.BytesIO(gcode_text.encode("utf-8"))
+            ),
+            allow_overwrite=True,
+        )
+        return rel_path
+
+    # ------------------------------------------------------------ live bridge
+    # The home server is always on; the bridge process on it stays dormant
+    # (no F1 TV connection) until /activate and goes back to dormant on /sleep.
+    # All best-effort: the bridge is only needed for live tracking, so a
+    # failure here is logged and surfaced, never fatal to the race day.
+    def _bridge_url(self, path):
+        host = (self._settings.get(["bridge_host"]) or "").strip()
+        if not host:
+            return None
+        port = self._settings.get_int(["bridge_http_port"]) or 8081
+        return "http://{}:{}{}".format(host, port, path)
+
+    def _bridge_call(self, method, path, **kwargs):
+        url = self._bridge_url(path)
+        if not url:
+            return None
+        try:
+            resp = requests.request(method, url, timeout=10, **kwargs)
+            status = resp.json()
+        except (requests.RequestException, ValueError) as exc:
+            self._logger.warning("F1Sisyphus: live bridge %s %s failed: %s", method, url, exc)
+            with self._lock:
+                self._bridge_status = {"state": "unreachable", "last_error": str(exc)}
+            return None
+        with self._lock:
+            self._bridge_status = status
+        return status
+
+    def _bridge_token_problem(self, status):
+        token = (status or {}).get("token") or {}
+        if token.get("valid"):
+            return None
+        return "live bridge: F1TV token {} (expires {}) -- log in again, or there is no live tracking".format(
+            "expired" if token.get("present") else "missing", token.get("expires"))
+
+    def _activate_bridge(self):
+        hours = self._settings.get_float(["bridge_active_hours"]) or 5.0
+        status = self._bridge_call("POST", "/activate", params={"hours": hours})
+        if status is None:
+            if self._bridge_url("/"):
+                with self._lock:
+                    self._last_error = "live bridge unreachable at {}".format(self._bridge_url("/"))
+            return
+        problem = self._bridge_token_problem(status)
+        if problem:
+            self._logger.error("F1Sisyphus: %s", problem)
+            with self._lock:
+                self._last_error = problem
+        else:
+            self._logger.info("F1Sisyphus: live bridge active (F1TV token valid for %s h more)",
+                              (status.get("token") or {}).get("hours_left"))
+
+    def _sleep_bridge(self):
+        if self._bridge_call("POST", "/sleep") is not None:
+            self._logger.info("F1Sisyphus: live bridge back to dormant")
+
+    def _refresh_bridge_status(self):
+        status = self._bridge_call("GET", "/status")
+        problem = self._bridge_token_problem(status) if status else None
+        if problem:
+            with self._lock:
+                nxt = self._next_scheduled_race
+            self._logger.warning("F1Sisyphus: %s (next race: %s)", problem,
+                                 (nxt or {}).get("date_start"))
 
     def _get_or_build_circuit_path(self, circuit_key):
         circuits_folder = self._settings.get(["circuits_folder"])
@@ -312,9 +562,24 @@ class F1SisyphusPlugin(
 
     # ----------------------------------------- phase 2: DRAW_CIRCUIT -> WAIT_FOR_LIVE
     def _enter_wait_for_live(self):
+        now_utc = datetime.datetime.now(datetime.timezone.utc)
         with self._lock:
             _, phase = race.advance_on_draw_done(self._phase)
             self._phase = phase
+            upcoming = self._upcoming_session or {}
+        try:
+            race_start = _parse_iso_utc(upcoming["date_start"]) if upcoming.get("date_start") else None
+        except ValueError:
+            race_start = None
+        deadline = race.wait_for_live_deadline(
+            race_start, now_utc,
+            self._settings.get_int(["wait_for_live_grace_minutes"]) or 150,
+            self._settings.get_int(["wait_for_live_fallback_minutes"]) or 240,
+        )
+        with self._lock:
+            self._wait_deadline = deadline
+        self._logger.info("F1Sisyphus: waiting for the session to go live (gives up at %s UTC)",
+                          deadline.strftime("%Y-%m-%d %H:%M"))
 
         interval = float(self._settings.get(["wait_for_live_poll_interval"]))
         timer = RepeatedTimer(interval, self._poll_session_live, run_first=True)
@@ -327,6 +592,7 @@ class F1SisyphusPlugin(
             if self._phase != race.PHASE_WAIT_FOR_LIVE:
                 return
             upcoming = self._upcoming_session
+            deadline = self._wait_deadline
 
         if self._settings.get_boolean(["force_live_for_testing"]):
             live = True
@@ -334,6 +600,16 @@ class F1SisyphusPlugin(
             live = self._check_session_live(upcoming)
 
         if not live:
+            if deadline and datetime.datetime.now(datetime.timezone.utc) > deadline:
+                with self._lock:
+                    timer = self._wait_timer
+                    self._wait_timer = None
+                if timer:
+                    timer.cancel()
+                with self._lock:
+                    self._last_error = "the session never went live (gave up at {} UTC)".format(
+                        deadline.strftime("%H:%M"))
+                self._run_bg(self._enter_complete, "no live data before the wait deadline")
             return
 
         with self._lock:
@@ -343,14 +619,26 @@ class F1SisyphusPlugin(
             timer.cancel()
         self._run_bg(self._enter_tracking)
 
+    def _live_session_key(self, upcoming):
+        """The live bridge serves only the session being streamed and ignores
+        session_key, so with a bridge configured a missing key is no reason
+        to stall; real OpenF1 needs the key."""
+        key = (upcoming or {}).get("session_key")
+        if key:
+            return key
+        if (self._settings.get(["live_location_api_base"]) or "").strip():
+            return "latest"
+        return None
+
     def _check_session_live(self, upcoming):
-        if not upcoming or not upcoming.get("session_key"):
+        session_key = self._live_session_key(upcoming)
+        if not session_key:
             return False
         now_utc = datetime.datetime.now(datetime.timezone.utc)
-        date_gt = (now_utc - datetime.timedelta(seconds=120)).isoformat()
+        date_gt = (now_utc - datetime.timedelta(seconds=120)).isoformat(timespec="microseconds")
         try:
-            points = self._get_openf1().get_location(
-                upcoming["session_key"], self._settings.get_int(["driver_number"]), date_gt=date_gt
+            points = self._get_location_client().get_location(
+                session_key, self._settings.get_int(["driver_number"]), date_gt=date_gt
             )
         except OpenF1Error as exc:
             self._logger.warning("F1Sisyphus: live-check poll failed: %s", exc)
@@ -373,7 +661,12 @@ class F1SisyphusPlugin(
             self._last_lap_lit = False
             upcoming = self._upcoming_session
 
-        bounds = self._calibrate_bounds(upcoming)
+        bounds = self._outline_bounds()
+        if bounds:
+            self._logger.info("F1Sisyphus: tracking with the drawn outline's bounds %s", bounds)
+        else:
+            bounds = self._calibrate_bounds(upcoming)
+            self._logger.info("F1Sisyphus: tracking with calibrated bounds %s", bounds)
         with self._lock:
             self._bounds = bounds
 
@@ -391,11 +684,28 @@ class F1SisyphusPlugin(
             self._tracking_timer = timer
         timer.start()
 
-    def _calibrate_bounds(self, upcoming):
-        if not upcoming or not upcoming.get("session_key"):
+    def _outline_bounds(self):
+        """Track-unit bounds the current circuit outline was drawn with (its
+        bounds header), so the live trace lands exactly on the drawn track.
+        None for outlines cached before the header existed."""
+        with self._lock:
+            path = self._current_circuit_path
+        if not path:
             return None
         try:
-            data = self._get_openf1().get_location(upcoming["session_key"], self._settings.get_int(["driver_number"]))
+            with io.open(self._file_manager.path_on_disk("local", path), "r", encoding="utf-8") as fh:
+                head = "".join(fh.readline() for _ in range(5))
+        except Exception as exc:
+            self._logger.warning("F1Sisyphus: could not read the outline bounds from %s: %s", path, exc)
+            return None
+        return circuit.parse_bounds_header(head)
+
+    def _calibrate_bounds(self, upcoming):
+        session_key = self._live_session_key(upcoming)
+        if not session_key:
+            return None
+        try:
+            data = self._get_location_client().get_location(session_key, self._settings.get_int(["driver_number"]))
         except OpenF1Error as exc:
             self._logger.warning("F1Sisyphus: calibration request failed: %s", exc)
             return None
@@ -429,10 +739,11 @@ class F1SisyphusPlugin(
             self._run_bg(self._enter_complete)
             return
 
-        if not upcoming or not upcoming.get("session_key"):
+        session_key = self._live_session_key(upcoming)
+        if not session_key:
             return
 
-        if self._poll_race_control_due() and self._poll_race_control(upcoming):
+        if self._poll_race_control_due() and self._poll_race_control(session_key, upcoming):
             # CHEQUERED seen: _poll_race_control already cancelled the tracking
             # timer and dispatched _enter_complete. No point also fetching
             # more position data this tick.
@@ -442,8 +753,8 @@ class F1SisyphusPlugin(
             last_seen = self._last_seen_date
 
         try:
-            points = self._get_openf1().get_location(
-                upcoming["session_key"], self._settings.get_int(["driver_number"]), date_gt=last_seen
+            points = self._get_location_client().get_location(
+                session_key, self._settings.get_int(["driver_number"]), date_gt=last_seen
             )
         except OpenF1Error as exc:
             self._logger.warning("F1Sisyphus: tracking poll failed: %s", exc)
@@ -482,21 +793,22 @@ class F1SisyphusPlugin(
         every = self._settings.get_int(["flag_poll_every_ticks"]) or 5
         return tick % every == 0
 
-    def _poll_race_control(self, upcoming):
+    def _poll_race_control(self, session_key, upcoming):
         """Polls race_control for new flag/lap messages and reacts on the
         nanoled plugin (if F1-mode lighting is enabled and available).
         Returns True if a CHEQUERED flag was seen -- the caller short-circuits
         straight to _enter_complete rather than waiting on the no-data
-        timeout, since CHEQUERED is a clean, unambiguous "race over" signal."""
+        timeout, since CHEQUERED is a clean, unambiguous "race over" signal.
+        Goes through the live bridge (which serves race_control from the F1
+        live feed while active): real OpenF1 is paywalled during live
+        sessions. The chequered flag ends the race with or without LEDs."""
         nano = self._get_nano()
-        if not nano:
-            return False
 
         with self._lock:
             last_seen = self._last_seen_flag_date
 
         try:
-            rows = self._get_openf1().get_race_control(upcoming["session_key"], date_gt=last_seen)
+            rows = self._get_location_client().get_race_control(session_key, date_gt=last_seen)
         except OpenF1Error as exc:
             self._logger.warning("F1Sisyphus: race_control poll failed: %s", exc)
             return False
@@ -511,7 +823,7 @@ class F1SisyphusPlugin(
         flag_rows = [r for r in rows if r.get("category") == "Flag"]
         chequered = any(r.get("flag") == "CHEQUERED" for r in flag_rows)
 
-        if flag_rows:
+        if flag_rows and nano:
             color = FLAG_TO_LED_COLOR.get(flag_rows[-1].get("flag"))
             with self._lock:
                 changed = bool(color) and color != self._last_led_color
@@ -520,16 +832,19 @@ class F1SisyphusPlugin(
                 with self._lock:
                     self._last_led_color = color
 
-        self._maybe_light_last_lap(upcoming, rows, nano)
+        if nano:
+            self._maybe_light_last_lap(upcoming, rows, nano)
 
         if chequered:
-            nano["flash_white"]()
+            self._logger.info("F1Sisyphus: chequered flag")
+            if nano:
+                nano["flash_white"]()
             with self._lock:
                 timer = self._tracking_timer
                 self._tracking_timer = None
             if timer:
                 timer.cancel()
-            self._run_bg(self._enter_complete)
+            self._run_bg(self._enter_complete, "chequered flag")
             return True
 
         return False
@@ -572,6 +887,11 @@ class F1SisyphusPlugin(
             if (dx * dx + dy * dy) ** 0.5 < min_move:
                 return
 
+        tx, ty = circuit.clamp_to_table(
+            tx, ty,
+            float(self._settings.get(["table_min_x"])), float(self._settings.get(["table_max_x"])),
+            float(self._settings.get(["table_min_y"])), float(self._settings.get(["table_max_y"])),
+        )
         feedrate = int(self._settings.get(["feedrate"]))
         self._printer.commands("G1 X{:.2f} Y{:.2f} F{}".format(tx, ty, feedrate))
 
@@ -609,20 +929,30 @@ class F1SisyphusPlugin(
         return transform_fn(x, y)
 
     # ------------------------------------ phase 4: TRACKING -> COMPLETE -> power off
-    def _enter_complete(self):
+    def _enter_complete(self, reason=None):
         with self._lock:
-            _, phase = race.advance_on_race_ended(self._phase)
+            if self._phase == race.PHASE_WAIT_FOR_LIVE:
+                _, phase = race.advance_on_wait_timeout(self._phase)
+            elif self._phase == race.PHASE_TRACKING:
+                _, phase = race.advance_on_race_ended(self._phase)
+            else:  # simulate_complete / manual: run the end-of-race sequence from anywhere
+                phase = race.PHASE_COMPLETE
             self._phase = phase
+            self._wait_deadline = None
+        self._logger.info("F1Sisyphus: race over (%s)", reason or "requested")
 
         nano = self._get_nano()
         if nano:
             nano["set_pattern"](10)  # back to the Nano's own default ambient pattern
 
+        self._sleep_bridge()
+
         try:
-            self._reschedule_for_next_race()
+            self._ensure_next_race_schedule(reason="race complete")
         except (OpenF1Error, ShellyError) as exc:
-            self._stop_with_error("reschedule failed, leaving phase=complete: {}".format(exc))
-            return
+            # Not a reason to leave the table on all night: the schedule keeper
+            # retries on every boot, and SandTable boots the Pi twice a day.
+            self._stop_with_error("reschedule failed (retried at the next boot): {}".format(exc))
 
         try:
             self._power_off()
@@ -637,53 +967,122 @@ class F1SisyphusPlugin(
             self._upcoming_session = None
             self._current_circuit_path = None
 
-    def _reschedule_for_next_race(self):
-        now_utc = datetime.datetime.now(datetime.timezone.utc)
-        # Always use the public OpenF1 API for scheduling — the bridge only serves
-        # live location data and may be down or returning 401 when the race ends.
-        public_client = OpenF1Client("https://api.openf1.org/v1")
-        next_race = public_client.get_upcoming_race(now_utc)
-        if next_race is None:
-            self._logger.warning("F1Sisyphus: no upcoming race found; skipping reschedule")
-            return
+    # ------------------------------------------------------ schedule keeper
+    def _cached_race_for(self, now_utc):
+        """The race the keeper cached, if it starts within the next 12 hours
+        (or started less than 3 hours ago) -- i.e. the race we woke up for."""
+        cached = self._settings.get(["next_race_cache"])
+        if not isinstance(cached, dict) or not cached.get("date_start"):
+            return None
+        try:
+            start = _parse_iso_utc(cached["date_start"])
+        except ValueError:
+            return None
+        if now_utc - datetime.timedelta(hours=3) <= start <= now_utc + datetime.timedelta(hours=12):
+            return dict(cached)
+        return None
 
-        race_start_utc = _parse_iso_utc(next_race["date_start"])
-        wake_utc = race.compute_wake_time(race_start_utc, self._settings.get_int(["lead_minutes"]))
-
-        dry = self._settings.get_boolean(["dry_run"])
-        host = self._settings.get(["shelly_host"])
-        switch_id = self._settings.get_int(["shelly_switch_id"])
-        script_id = self._settings.get(["shelly_script_id"])
-        race_name = "F1-{}".format(next_race.get("country_name", "Unknown"))
-
-        client = shelly.ShellyClient(host, self._settings.get(["shelly_password"]))
-        tz_name = client.get_timezone()
-        wake_local = wake_utc.astimezone(ZoneInfo(tz_name)) if tz_name else wake_utc
-        timespec = shelly.to_timespec(wake_local)
-
-        if dry:
-            calls = shelly.build_wake_schedule_calls(switch_id, script_id)
-            self._logger.info(
-                "F1Sisyphus DRY RUN: would reschedule %s, wake=%s, timespec=%r, calls=%r",
-                race_name, wake_local, timespec, calls,
-            )
-            with self._lock:
-                self._next_scheduled_race = next_race
-            return
-
-        if script_id is None:
-            raise ShellyError("shelly_script_id is not configured; deploy f1sisyphus_waker on the Shelly first")
-
-        calls = shelly.build_wake_schedule_calls(switch_id, script_id)
-        prev_id = self._settings.get(["shelly_schedule_id"])
-        new_id = shelly.replace_schedule(client, prev_id, timespec, calls)
-        self._settings.set(["shelly_schedule_id"], new_id)
-        self._settings.save()
+    def _remember_next_race(self, next_race):
+        keep = ("session_key", "meeting_key", "circuit_key", "circuit_short_name",
+                "country_name", "location", "date_start", "date_end", "year")
+        cached = {k: next_race.get(k) for k in keep if next_race.get(k) is not None}
         with self._lock:
-            self._next_scheduled_race = next_race
-        self._logger.info("F1Sisyphus: rescheduled %s, new schedule id=%s, wake=%s", race_name, new_id, wake_local)
+            self._next_scheduled_race = cached
+        if self._settings.get(["next_race_cache"]) != cached:
+            self._settings.set(["next_race_cache"], cached)
+            self._settings.save()
+
+    def _ensure_next_race_schedule(self, reason=""):
+        """Point the Shelly's F1 wake job at the next race whose wake time is
+        still ahead; disable it when no future race is published (so last
+        race's date can't fire again next year). Idempotent -- safe to run on
+        every boot. Also caches that race and pre-builds its circuit outline,
+        so race day doesn't depend on OpenF1 answering during the live window.
+        Returns the race, None when there is none, or False when it could not
+        run yet (Pi clock not synced)."""
+        with self._keeper_lock:
+            dry = self._settings.get_boolean(["dry_run"])
+            lead = self._settings.get_int(["lead_minutes"]) or 60
+            switch_id = self._settings.get_int(["shelly_switch_id"])
+            script_id = self._settings.get(["shelly_script_id"])
+            script_id = int(script_id) if script_id not in (None, "") else None
+            prev_id = self._settings.get(["shelly_schedule_id"])
+            prev_id = int(prev_id) if prev_id not in (None, "") else None
+
+            client = shelly.ShellyClient(self._settings.get(["shelly_host"]), self._settings.get(["shelly_password"]))
+            shelly_unix = client.rpc("Sys.GetStatus").get("unixtime")
+            if shelly_unix and abs(shelly_unix - time.time()) > CLOCK_TOLERANCE_SECONDS:
+                self._logger.warning("F1Sisyphus: Pi clock is %+.0fs off the Shelly's; not rescheduling yet",
+                                     time.time() - shelly_unix)
+                return False
+
+            now_utc = datetime.datetime.now(datetime.timezone.utc)
+            # Scheduling always uses public OpenF1 (the bridge may be dormant).
+            next_race = OpenF1Client(PUBLIC_OPENF1).get_upcoming_race(
+                now_utc + datetime.timedelta(minutes=lead))
+
+            if next_race is None:
+                with self._lock:
+                    self._next_scheduled_race = None
+                if dry:
+                    self._logger.info("F1Sisyphus DRY RUN: no upcoming race; would disable schedule %s", prev_id)
+                    return None
+                if prev_id is not None:
+                    _, action = shelly.ensure_schedule(client, prev_id, None, None, enable=False)
+                    self._logger.info("F1Sisyphus: no upcoming race published; schedule %s %s (%s)",
+                                      prev_id, "disabled" if action == "updated" else action, reason)
+                return None
+
+            race_start_utc = _parse_iso_utc(next_race["date_start"])
+            wake_utc = race.compute_wake_time(race_start_utc, lead)
+            tz_name = client.get_timezone()
+            wake_local = wake_utc.astimezone(ZoneInfo(tz_name)) if tz_name else wake_utc
+            timespec = shelly.to_timespec(wake_local)
+            calls = shelly.build_wake_schedule_calls(switch_id, script_id)
+            race_name = "F1-{}".format(next_race.get("country_name", "Unknown"))
+            self._remember_next_race(next_race)
+
+            if dry:
+                self._logger.info("F1Sisyphus DRY RUN: would schedule %s, wake=%s, timespec=%r",
+                                  race_name, wake_local, timespec)
+            else:
+                if script_id is None:
+                    raise ShellyError("shelly_script_id is not configured; deploy f1sisyphus_waker on the Shelly first")
+                new_id, action = shelly.ensure_schedule(client, prev_id, timespec, calls)
+                if new_id != prev_id:
+                    self._settings.set(["shelly_schedule_id"], new_id)
+                    self._settings.save()
+                log = self._logger.debug if action == "unchanged" else self._logger.info
+                log("F1Sisyphus: schedule %s %s: %s wake=%s (%s)", new_id, action, race_name, wake_local, reason)
+
+        self._prebuild_circuit(next_race.get("circuit_key"))
+        return next_race
+
+    def _prebuild_circuit(self, circuit_key):
+        if not circuit_key or self._settings.get(["circuit_key_override"]):
+            return
+        circuits_folder = self._settings.get(["circuits_folder"])
+        if self._file_manager.file_exists("local", circuit.circuit_cache_path(circuits_folder, circuit_key)):
+            return
+        try:
+            path = self._get_or_build_circuit_path(circuit_key)
+            self._logger.info("F1Sisyphus: pre-built the circuit outline %s", path)
+        except (CircuitError, OpenF1Error) as exc:
+            self._logger.warning("F1Sisyphus: could not pre-build circuit %s yet: %s", circuit_key, exc)
+
+    def _park_sandtable(self):
+        """Ask octoprint_sandtable to move the carriage away from the table
+        edges before power goes, so the next power-on doesn't start next to
+        the frame. Soft dependency: older SandTable versions lack the helper."""
+        try:
+            helpers = self._plugin_manager.get_helpers("sandtable", "park_for_power_off")
+            if helpers and "park_for_power_off" in helpers:
+                self._logger.info("F1Sisyphus: park before power-off: %s", helpers["park_for_power_off"]())
+        except Exception:
+            self._logger.exception("F1Sisyphus: SandTable park failed; powering off anyway")
 
     def _power_off(self):
+        self._park_sandtable()
         dry = self._settings.get_boolean(["dry_run"])
         delay = self._settings.get_int(["off_delay_seconds"]) or 0
         shutdown = self._settings.get_boolean(["shutdown_pi"])
@@ -726,12 +1125,15 @@ class F1SisyphusPlugin(
     def _is_our_print(self, payload):
         with self._lock:
             current = self._current_circuit_path
-        if not current:
+        return self._print_matches(payload, current)
+
+    def _print_matches(self, payload, path):
+        if not path:
             return True
         done = (payload or {}).get("path") or (payload or {}).get("file") or ""
         if not done:
             return True
-        return os.path.basename(done) == os.path.basename(current)
+        return os.path.basename(done) == os.path.basename(path)
 
     def _run_bg(self, target, *args):
         def _safe():
@@ -753,6 +1155,9 @@ class F1SisyphusPlugin(
             simulate_complete=[],
             power_off_now=[],
             reschedule_now=[],
+            replay=[],
+            test_led=["color"],
+            bridge=[],
         )
 
     def on_api_command(self, command, data):
@@ -771,14 +1176,48 @@ class F1SisyphusPlugin(
             except ShellyError as exc:
                 return flask.jsonify(ok=False, message=str(exc))
         if command == "simulate_complete":
-            self._run_bg(self._enter_complete)
+            self._run_bg(self._enter_complete, "simulated from the UI")
             return flask.jsonify(ok=True, message="Simulating race-complete", status=self._status())
         if command == "power_off_now":
             self._run_bg(self._power_off)
             return flask.jsonify(ok=True, message="Power-off triggered", status=self._status())
         if command == "reschedule_now":
-            self._run_bg(self._reschedule_for_next_race)
+            self._run_bg(self._ensure_next_race_schedule, "manual")
             return flask.jsonify(ok=True, message="Reschedule triggered", status=self._status())
+        if command == "bridge":
+            action = ((data or {}).get("action") or "status").lower()
+            if action == "activate":
+                self._activate_bridge()
+            elif action == "sleep":
+                self._sleep_bridge()
+            else:
+                self._bridge_call("GET", "/status")
+            with self._lock:
+                bridge = self._bridge_status
+            return flask.jsonify(ok=bridge is not None, message="bridge: {}".format((bridge or {}).get("state")),
+                                 status=self._status())
+        if command == "replay":
+            data = data or {}
+            ok, msg = self.start_replay(
+                session_key=data.get("session_key"),
+                driver_number=data.get("driver_number"),
+                target_points=data.get("target_points"),
+            )
+            return flask.jsonify(ok=ok, message=msg, status=self._status())
+        if command == "test_led":
+            # Exercises the exact _get_nano()/helpers path _poll_race_control
+            # uses during live TRACKING -- not just nanoled's own API, which
+            # only proves the hardware works, not that this plugin can reach it.
+            color = (data or {}).get("color") or "YELLOW"
+            nano = self._get_nano()
+            if nano is None:
+                return flask.jsonify(
+                    ok=False,
+                    message="_get_nano() returned None -- nano_f1_lights_enabled is off, "
+                            "or the nanoled plugin/helpers aren't available",
+                )
+            result = nano["set_solid"](color)
+            return flask.jsonify(ok=bool(result), message="set_solid({!r}) -> {!r}".format(color, result))
         return flask.jsonify(ok=False, message="Unknown command")
 
     def on_api_get(self, request):
@@ -796,6 +1235,10 @@ class F1SisyphusPlugin(
                 next_scheduled_race=self._next_scheduled_race,
                 last_led_color=self._last_led_color,
                 last_lap_lit=self._last_lap_lit,
+                replay_running=self._replay_running,
+                replay_path=self._replay_path,
+                wait_deadline=self._wait_deadline.isoformat() if self._wait_deadline else None,
+                bridge=self._bridge_status,
             )
 
     def get_status(self):

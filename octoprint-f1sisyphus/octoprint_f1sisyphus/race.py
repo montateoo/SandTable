@@ -57,6 +57,27 @@ def advance_on_race_ended(phase):
     return (ACTION_POWER_OFF, PHASE_COMPLETE)
 
 
+def advance_on_wait_timeout(phase):
+    """WAIT_FOR_LIVE never saw the session go live before its deadline (feed
+    down, F1TV token expired, race cancelled) -> give up and power off, so the
+    table is not left on forever and the next race still gets scheduled.
+    Raises ValueError if called from any phase other than WAIT_FOR_LIVE."""
+    if phase != PHASE_WAIT_FOR_LIVE:
+        raise ValueError("advance_on_wait_timeout called from phase {!r}".format(phase))
+    return (ACTION_POWER_OFF, PHASE_COMPLETE)
+
+
+def wait_for_live_deadline(race_start_utc, entered_utc, grace_minutes, fallback_minutes):
+    """When WAIT_FOR_LIVE gives up: grace_minutes after the scheduled race
+    start when it is known, else fallback_minutes after entering the phase.
+    Never earlier than entered_utc + 30 min, so a late wake still gets a
+    chance to see the session go live."""
+    floor = entered_utc + datetime.timedelta(minutes=30)
+    if race_start_utc is not None:
+        return max(race_start_utc + datetime.timedelta(minutes=grace_minutes), floor)
+    return max(entered_utc + datetime.timedelta(minutes=fallback_minutes), floor)
+
+
 def compute_wake_time(next_race_start_utc, lead_minutes):
     """next_race_start_utc - lead_minutes. Pure UTC-in/UTC-out datetime
     arithmetic; converting to the Shelly device's local tz for the cron

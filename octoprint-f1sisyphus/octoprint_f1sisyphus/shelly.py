@@ -109,6 +109,37 @@ def build_wake_schedule_calls(switch_id, script_id):
     ]
 
 
+def ensure_schedule(client, schedule_id, timespec, calls, enable=True):
+    """Make job `schedule_id` fire at `timespec` with `calls` (enabled or not),
+    touching only that one job. Idempotent: returns (id, action) where action
+    is "unchanged", "updated" or "created" -- "created" (a new id the caller
+    MUST persist) only when the job no longer exists on the device. A missing
+    job that should be disabled is left missing ("absent"). timespec/calls of
+    None keep the job's current ones (used to just disable it)."""
+    job = None
+    if schedule_id is not None:
+        for j in client.list_schedules():
+            if j.get("id") == schedule_id:
+                job = j
+                break
+    if job is None:
+        if not enable or timespec is None or calls is None:
+            return schedule_id, "absent"
+        return client.create_schedule(timespec, calls), "created"
+    want_timespec = job.get("timespec") if timespec is None else timespec
+    want_calls = job.get("calls") if calls is None else calls
+    if (job.get("timespec") == want_timespec and job.get("calls") == want_calls
+            and bool(job.get("enable")) == bool(enable)):
+        return schedule_id, "unchanged"
+    params = {"id": schedule_id, "enable": bool(enable)}
+    if timespec is not None:
+        params["timespec"] = timespec
+    if calls is not None:
+        params["calls"] = calls
+    client.rpc("Schedule.Update", params)
+    return schedule_id, "updated"
+
+
 def replace_schedule(client, prev_schedule_id, timespec, calls):
     """Delete prev_schedule_id (if not None) then create exactly one new
     schedule job. Returns the new job's id, which the caller MUST persist

@@ -167,3 +167,55 @@ def test_replace_schedule_never_calls_delete_all():
     shelly.replace_schedule(client, 7, "0 0 12 1 1 *", [{"method": "x"}])
     for call in client.calls:
         assert call[0] != "delete_all"
+
+
+# --- ensure_schedule (idempotent, touches only its own job) -------------------
+class FakeScheduleClient:
+    def __init__(self, jobs):
+        self.jobs = jobs
+        self.calls = []
+
+    def list_schedules(self):
+        return [dict(j) for j in self.jobs]
+
+    def create_schedule(self, timespec, calls):
+        self.calls.append(("create", timespec))
+        return 9
+
+    def rpc(self, method, params=None):
+        self.calls.append((method, params))
+        return {}
+
+
+CALLS = shelly.build_wake_schedule_calls(0, 2)
+SANDTABLE_JOB = {"id": 1, "enable": True, "timespec": "0 0 20 * * *", "calls": []}
+
+
+def test_ensure_schedule_unchanged_makes_no_write():
+    c = FakeScheduleClient([SANDTABLE_JOB, {"id": 3, "enable": True, "timespec": "0 0 13 6 12 *", "calls": CALLS}])
+    assert shelly.ensure_schedule(c, 3, "0 0 13 6 12 *", CALLS) == (3, "unchanged")
+    assert c.calls == []
+
+
+def test_ensure_schedule_updates_stale_job_in_place():
+    c = FakeScheduleClient([SANDTABLE_JOB, {"id": 3, "enable": True, "timespec": "0 0 14 26 7 *", "calls": CALLS}])
+    assert shelly.ensure_schedule(c, 3, "0 0 13 6 12 *", CALLS) == (3, "updated")
+    assert c.calls == [("Schedule.Update", {"id": 3, "enable": True, "timespec": "0 0 13 6 12 *", "calls": CALLS})]
+
+
+def test_ensure_schedule_recreates_a_missing_job():
+    c = FakeScheduleClient([SANDTABLE_JOB])
+    assert shelly.ensure_schedule(c, 3, "0 0 13 6 12 *", CALLS) == (9, "created")
+    assert c.calls == [("create", "0 0 13 6 12 *")]
+
+
+def test_ensure_schedule_disable_keeps_timespec_and_never_touches_other_jobs():
+    c = FakeScheduleClient([SANDTABLE_JOB, {"id": 3, "enable": True, "timespec": "0 0 13 6 12 *", "calls": CALLS}])
+    assert shelly.ensure_schedule(c, 3, None, None, enable=False) == (3, "updated")
+    assert c.calls == [("Schedule.Update", {"id": 3, "enable": False})]
+
+
+def test_ensure_schedule_disable_of_missing_job_is_a_no_op():
+    c = FakeScheduleClient([SANDTABLE_JOB])
+    assert shelly.ensure_schedule(c, 3, None, None, enable=False) == (3, "absent")
+    assert c.calls == []

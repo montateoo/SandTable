@@ -128,6 +128,39 @@ def points_to_gcode(points, transform_fn, feedrate, closed_loop=True):
     return "\n".join(lines) + ("\n" if lines else "")
 
 
+BOUNDS_TAG = "; f1sisyphus bounds="
+
+
+def bounds_header(bounds):
+    """G-code comment line recording the track-unit bounds an outline was
+    drawn with, so live tracking can reuse the exact same mapping and the
+    traced car lands on the drawn track. OctoPrint strips ';' comments before
+    sending, so GRBL never sees it."""
+    return "{}{}\n".format(BOUNDS_TAG, ",".join(repr(float(v)) for v in bounds))
+
+
+def parse_bounds_header(text):
+    """(min_x, max_x, min_y, max_y) from the first lines of an outline written
+    with bounds_header(), or None (older cached outlines have no header)."""
+    for line in text.splitlines()[:5]:
+        if line.startswith(BOUNDS_TAG):
+            try:
+                vals = tuple(float(v) for v in line[len(BOUNDS_TAG):].split(","))
+            except ValueError:
+                return None
+            if len(vals) == 4 and vals[1] > vals[0] and vals[3] > vals[2]:
+                return vals
+            return None
+    return None
+
+
+def clamp_to_table(tx, ty, table_min_x, table_max_x, table_min_y, table_max_y):
+    """Last line of defence: a live point outside the calibrated bounds (pit
+    lane, a different racing line, a bad calibration) must never become a
+    move outside the table's travel."""
+    return (min(max(tx, table_min_x), table_max_x), min(max(ty, table_min_y), table_max_y))
+
+
 def circuit_cache_path(circuits_folder, circuit_key):
     """Pure path-naming helper: '{circuits_folder}/{circuit_key}.gcode'."""
     return "{}/{}.gcode".format(circuits_folder, circuit_key)
@@ -168,7 +201,7 @@ def build_circuit_gcode(openf1_client, circuit_key, driver_number, now_utc, tabl
 
         table_min_x, table_max_x, table_min_y, table_max_y = table_bounds
         transform_fn = make_transform(bounds, table_min_x, table_max_x, table_min_y, table_max_y, margin, flip_x, flip_y)
-        return points_to_gcode(in_lap, transform_fn, feedrate)
+        return bounds_header(bounds) + points_to_gcode(in_lap, transform_fn, feedrate)
     except OpenF1Error as exc:
         raise CircuitError(str(exc))
 

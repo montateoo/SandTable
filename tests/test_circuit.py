@@ -179,3 +179,21 @@ def test_make_transform_none_bounds_returns_none_for_any_point():
 def test_make_transform_zero_span_returns_none():
     transform_fn = circuit.make_transform((5, 5, 0, 10), 0, 100, 0, 100, margin=10, flip_x=False, flip_y=False)
     assert transform_fn(5, 5) is None
+
+
+# --- outline bounds header + clamp (added 2026-12-05) -------------------------
+def test_bounds_header_round_trips():
+    b = (-1234.5, 8000.0, -300.25, 4100.0)
+    text = circuit.bounds_header(b) + "G1 X1.00 Y2.00 F3000\n"
+    assert circuit.parse_bounds_header(text) == b
+
+
+def test_parse_bounds_header_absent_or_bad():
+    assert circuit.parse_bounds_header("G1 X1 Y2\n") is None
+    assert circuit.parse_bounds_header(circuit.BOUNDS_TAG + "1,2,3\n") is None
+    assert circuit.parse_bounds_header(circuit.BOUNDS_TAG + "5,1,0,1\n") is None  # max < min
+
+
+def test_clamp_to_table():
+    assert circuit.clamp_to_table(-5, 250, 0, 200, 0, 200) == (0, 200)
+    assert circuit.clamp_to_table(50, 60, 0, 200, 0, 200) == (50, 60)

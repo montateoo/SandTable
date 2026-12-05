@@ -65,3 +65,41 @@ a print job starts, so it won't fight a real print.
   literal real-time-paced replay of a historical session for demo
   purposes, you'd want to throttle sends based on the gap between each
   point's timestamp.
+
+## Race day (v0.2)
+
+- **Wake:** a Shelly schedule (job id in `shelly_schedule_id`) powers the
+  table `lead_minutes` before the race and runs the `f1sisyphus_waker`
+  script, which calls the plugin's `start` command. The plugin then draws
+  the circuit outline, waits for the session to go live, traces the driver,
+  and at the chequered flag (or no-data timeout / safety cap) parks the
+  carriage, reschedules and powers off.
+- **Self-healing schedule:** 3 minutes after every boot (and every
+  `schedule_check_interval_hours` while up) the plugin points the Shelly job
+  at the next non-cancelled race whose wake time is still ahead, caches that
+  race and pre-builds its outline. It only touches its own job, makes no
+  write when nothing changed, refuses to run while the Pi's clock disagrees
+  with the Shelly's (no RTC on the Pi), and disables the job when no future
+  race is published. Before v0.2 the job only moved at the end of a
+  completed race, so one stuck race froze it for months.
+- **Gives up instead of hanging:** if the session never goes live by
+  `wait_for_live_grace_minutes` after the scheduled start, the cycle
+  reschedules and powers off. A failed reschedule no longer keeps the table
+  on: the next boot retries it.
+- **Live bridge:** OpenF1 is paywalled during live sessions, so live
+  `location` and `race_control` come from `f1sisyphus_location_bridge.py`
+  (DriverTV repo) on the always-on home server (`bridge_host`,
+  `live_location_api_base`). The bridge is dormant (no F1 TV connection)
+  until the plugin calls `POST /activate` at wake, and goes back to dormant
+  on `POST /sleep` at the end (it also auto-sleeps after
+  `bridge_active_hours`). The tab shows its state and the F1TV token expiry.
+- **F1TV token:** it lives only 4 days. Before a race weekend run
+  `python -m fastf1 auth --authenticate f1tv` (browser login, any PC with
+  FastF1) and copy `f1auth.json` to the server's
+  `~/.local/share/fastf1/`. With an expired token the tab shows
+  "F1TV token EXPIRED" and the race is drawn without live tracking.
+- **Alignment and safety:** new outlines record their track bounds in a
+  `; f1sisyphus bounds=` comment, and live tracking reuses them so the car
+  runs on the drawn track; outlines cached before v0.2 fall back to
+  calibrating from the live data. Every live point is clamped to the table
+  area.
