@@ -83,6 +83,12 @@ class OpenF1Client(object):
             return None
         return min(candidates, key=_session_date)
 
+    def get_meeting(self, meeting_key):
+        """The meeting (Grand Prix weekend) dict, e.g. meeting_name 'Abu Dhabi
+        Grand Prix', or None when OpenF1 doesn't know the key."""
+        meetings = self._get("meetings", params={"meeting_key": meeting_key}) or []
+        return meetings[0] if meetings else None
+
     def get_latest_past_race_at_circuit(self, circuit_key, before_utc):
         """The most recent Race session at circuit_key starting strictly
         before before_utc, or None if this circuit has no past race yet."""

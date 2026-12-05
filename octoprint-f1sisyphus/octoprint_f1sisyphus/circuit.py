@@ -14,12 +14,16 @@ octoprint_sandtable draws around _power_off_sequence.
 """
 
 import datetime
+import re
+import unicodedata
 
 try:
+    from . import lettering
     from .openf1 import OpenF1Error
 except ImportError:
     # Tests import these pure modules standalone (sys.path trick, no parent
     # package), the same boundary octoprint_sandtable draws around cycle.py/plug.py.
+    import lettering
     from openf1 import OpenF1Error
 
 
@@ -154,6 +158,23 @@ def parse_bounds_header(text):
     return None
 
 
+_OUTLINE_MOVE = re.compile(r"^G1 X-?\d+\.\d\d Y-?\d+\.\d\d F\d+$")
+
+
+def is_plugin_outline(text):
+    """True when the first lines of a file are this plugin's own outline
+    output (the bounds header, or before 0.2.0 plain 'G1 Xa.bc Yd.ef F3000'
+    moves), so it can be rebuilt from OpenF1 at will. Anything else in the
+    circuits folder (a drawing made with another tool) is the user's own and
+    must be kept as it is."""
+    lines = [line for line in text.splitlines()[:5] if line.strip()]
+    if not lines:
+        return False
+    if lines[0].startswith(BOUNDS_TAG):
+        return True
+    return all(_OUTLINE_MOVE.match(line) for line in lines)
+
+
 def clamp_to_table(tx, ty, table_min_x, table_max_x, table_min_y, table_max_y):
     """Last line of defence: a live point outside the calibrated bounds (pit
     lane, a different racing line, a bad calibration) must never become a
@@ -161,12 +182,59 @@ def clamp_to_table(tx, ty, table_min_x, table_max_x, table_min_y, table_max_y):
     return (min(max(tx, table_min_x), table_max_x), min(max(ty, table_min_y), table_max_y))
 
 
-def circuit_cache_path(circuits_folder, circuit_key):
-    """Pure path-naming helper: '{circuits_folder}/{circuit_key}.gcode'."""
-    return "{}/{}.gcode".format(circuits_folder, circuit_key)
+def _slug(text):
+    """'Montréal' -> 'montreal', 'Yas Marina Circuit' -> 'yas-marina-circuit'."""
+    if not text:
+        return ""
+    ascii_text = unicodedata.normalize("NFKD", str(text)).encode("ascii", "ignore").decode("ascii")
+    return re.sub(r"[^a-z0-9]+", "-", ascii_text.lower()).strip("-")
 
 
-def build_circuit_gcode(openf1_client, circuit_key, driver_number, now_utc, table_bounds, margin, flip_x, flip_y, feedrate):
+def circuit_file_stem(circuit_key, circuit_name=None, location=None):
+    """File name (no extension) for a circuit outline: OpenF1's circuit_short_name
+    and location, e.g. 'yas-marina-circuit_yas-marina', 'singapore_marina-bay';
+    a location that says the same as the name is left out ('monza'). Without
+    names (e.g. a circuit_key_override) it falls back to the key ('70')."""
+    parts = []
+    for text in (circuit_name, location):
+        s = _slug(text)
+        if s and s not in parts:
+            parts.append(s)
+    return "_".join(parts) if parts else str(circuit_key)
+
+
+def circuit_cache_path(circuits_folder, circuit_key, circuit_name=None, location=None):
+    """Pure path-naming helper: '{circuits_folder}/{circuit_file_stem}.gcode'.
+    Called with the key only it gives the pre-0.2.1 name '{circuits_folder}/{key}.gcode'."""
+    return "{}/{}.gcode".format(circuits_folder, circuit_file_stem(circuit_key, circuit_name, location))
+
+
+LABEL_TAG = "; f1sisyphus label="
+
+
+def label_gcode(label, outline_points, table_bounds, margin, feedrate):
+    """G-code that writes `label` (e.g. 'ABU DHABI GP') beside the outline and
+    then brings the ball onto the outline's start, so the outline G-code can
+    follow unchanged (see lettering.label_route). Starts with a LABEL_TAG
+    comment. Returns (gcode, note): gcode is "" when the label doesn't fit,
+    note says where it went or why it was left out."""
+    table_min_x, table_max_x, table_min_y, table_max_y = table_bounds
+    area = (table_min_x + margin, table_max_x - margin, table_min_y + margin, table_max_y - margin)
+    # The ball starts from home (bottom-left: min x, min y) after the boot homing.
+    route, info = lettering.label_route(label, outline_points, area, start_near=(table_min_x, table_min_y))
+    if route is None:
+        return "", "label {!r} left out: {}".format(label, info)
+    note = "label {!r}: {} strip, letters {:.0f} mm".format(label, info["strip"], info["letter_height"])
+    lines = ["{}{}".format(LABEL_TAG, label)]
+    for x, y in route:
+        line = "G1 X{:.2f} Y{:.2f} F{}".format(x, y, feedrate)
+        if line != lines[-1]:
+            lines.append(line)
+    return "\n".join(lines) + "\n", note
+
+
+def build_circuit_gcode(openf1_client, circuit_key, driver_number, now_utc, table_bounds, margin, flip_x, flip_y,
+                        feedrate, label=None, report=None):
     """Orchestrates: get_latest_past_race_at_circuit -> get_laps ->
     pick_reference_lap -> get_location -> filter_points_to_lap ->
     compute_bounds -> make_transform -> points_to_gcode. Raises CircuitError
@@ -175,7 +243,12 @@ def build_circuit_gcode(openf1_client, circuit_key, driver_number, now_utc, tabl
     table_bounds = (table_min_x, table_max_x, table_min_y, table_max_y).
     Bounds for the transform are calibrated from the reference lap's own
     points (not the live-tracking self._bounds, which isn't calibrated yet
-    while the outline is being drawn -- see __init__.py's _get_or_build_circuit_path)."""
+    while the outline is being drawn -- see __init__.py's _get_or_build_circuit_path).
+
+    label: text written beside the outline before it is drawn (the Grand
+    Prix name); the bounds header stays the first line and the outline's
+    own moves are the same as without a label. report: optional callable
+    given a one-line note about the label."""
     try:
         past_race = openf1_client.get_latest_past_race_at_circuit(circuit_key, now_utc)
         if past_race is None:
@@ -201,7 +274,15 @@ def build_circuit_gcode(openf1_client, circuit_key, driver_number, now_utc, tabl
 
         table_min_x, table_max_x, table_min_y, table_max_y = table_bounds
         transform_fn = make_transform(bounds, table_min_x, table_max_x, table_min_y, table_max_y, margin, flip_x, flip_y)
-        return bounds_header(bounds) + points_to_gcode(in_lap, transform_fn, feedrate)
+        outline = points_to_gcode(in_lap, transform_fn, feedrate)
+        lead_in = ""
+        if label:
+            outline_points = [transform_fn(p["x"], p["y"]) for p in in_lap if "x" in p and "y" in p]
+            outline_points = [xy for xy in outline_points if xy is not None]
+            lead_in, note = label_gcode(label, outline_points, table_bounds, margin, feedrate)
+            if report:
+                report(note)
+        return bounds_header(bounds) + lead_in + outline
     except OpenF1Error as exc:
         raise CircuitError(str(exc))
 

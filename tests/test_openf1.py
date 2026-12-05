@@ -129,3 +129,13 @@ def test_get_upcoming_race_skips_cancelled_sessions(fake_requests):
     cancelled["is_cancelled"] = True
     fake_requests.json_to_return = [cancelled, _session(3, "2026-08-01T13:00:00Z")]
     assert openf1.OpenF1Client().get_upcoming_race(NOW)["session_key"] == 3
+
+
+def test_get_meeting_returns_the_meeting_or_none(fake_requests):
+    fake_requests.json_to_return = [{"meeting_key": 1302, "meeting_name": "Abu Dhabi Grand Prix"}]
+    meeting = openf1.OpenF1Client().get_meeting(1302)
+    assert meeting["meeting_name"] == "Abu Dhabi Grand Prix"
+    method, url, params = fake_requests.last
+    assert url == "https://api.openf1.org/v1/meetings" and params == {"meeting_key": 1302}
+    fake_requests.json_to_return = []
+    assert openf1.OpenF1Client().get_meeting(9999) is None

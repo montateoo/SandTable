@@ -34,6 +34,7 @@ except ImportError:  # Python < 3.9
     from backports.zoneinfo import ZoneInfo
 
 from . import circuit
+from . import lettering
 from . import race
 from . import shelly
 from .circuit import CircuitError
@@ -168,6 +169,8 @@ class F1SisyphusPlugin(
             race_duration_safety_cap_minutes=180,
             circuits_folder="circuits",
             circuit_feedrate=3000,
+            # Write the Grand Prix name ("ABU DHABI GP") beside new outlines.
+            draw_circuit_name=True,
             feedrate=6000,
             table_min_x=0,
             table_max_x=200,
@@ -349,6 +352,11 @@ class F1SisyphusPlugin(
             next_race = self._cached_race_for(now_utc)
             if next_race:
                 self._logger.info("F1Sisyphus: using the cached race %s", next_race.get("country_name"))
+        elif not next_race.get("meeting_name"):
+            # The sessions endpoint has no Grand Prix name; the keeper cached it.
+            cached = self._settings.get(["next_race_cache"]) or {}
+            if cached.get("meeting_name") and cached.get("meeting_key") == next_race.get("meeting_key"):
+                next_race["meeting_name"] = cached["meeting_name"]
 
         upcoming = dict(next_race) if next_race else {}
         if circuit_key_override:
@@ -367,8 +375,11 @@ class F1SisyphusPlugin(
             self._enter_wait_for_live()
             return
 
+        # Name the file after the race's circuit -- unless an override points
+        # at another circuit than the race's own.
+        names = next_race if next_race and str(next_race.get("circuit_key")) == str(circuit_key) else None
         try:
-            path = self._get_or_build_circuit_path(circuit_key)
+            path = self._get_or_build_circuit_path(circuit_key, names)
         except (CircuitError, OpenF1Error) as exc:
             self._logger.warning("F1Sisyphus: circuit draw skipped (%s); proceeding to wait-for-live", exc)
             self._enter_wait_for_live()
@@ -526,12 +537,62 @@ class F1SisyphusPlugin(
             self._logger.warning("F1Sisyphus: %s (next race: %s)", problem,
                                  (nxt or {}).get("date_start"))
 
-    def _get_or_build_circuit_path(self, circuit_key):
-        circuits_folder = self._settings.get(["circuits_folder"])
-        rel_path = circuit.circuit_cache_path(circuits_folder, circuit_key)
+    def _circuit_paths(self, circuit_key, race_info=None):
+        """(named path, legacy key-only path) of a circuit's outline file."""
+        folder = self._settings.get(["circuits_folder"])
+        info = race_info or {}
+        named = circuit.circuit_cache_path(folder, circuit_key, info.get("circuit_short_name"),
+                                           info.get("location"))
+        return named, circuit.circuit_cache_path(folder, circuit_key)
+
+    def _get_or_build_circuit_path(self, circuit_key, race_info=None, fresh=False):
+        """race_info: the race dict whose circuit this is (for the file name:
+        circuit name + location, and the Grand Prix name written beside the
+        outline); None -> named after the key, no name written.
+
+        A '<key>.gcode' file (the pre-0.2.1 name) is renamed, not rebuilt
+        (OpenF1 may be locked on race day). fresh=True (the keeper, days
+        ahead) rebuilds it instead, so it gets the Grand Prix name, but only
+        when the plugin wrote it: a drawing made with another tool is the
+        user's own and is always kept as it is. A failed rebuild falls back
+        to renaming."""
+        rel_path, legacy = self._circuit_paths(circuit_key, race_info)
         if self._file_manager.file_exists("local", rel_path):
             return rel_path
+        has_legacy = legacy != rel_path and self._file_manager.file_exists("local", legacy)
+        if has_legacy and not (fresh and circuit.is_plugin_outline(self._read_head(legacy))):
+            return self._adopt_legacy_circuit(legacy, rel_path)
+        try:
+            self._build_circuit_file(circuit_key, rel_path, race_info)
+        except (CircuitError, OpenF1Error) as exc:
+            if not has_legacy:
+                raise
+            self._logger.warning("F1Sisyphus: could not rebuild %s (%s); keeping the old outline", rel_path, exc)
+            return self._adopt_legacy_circuit(legacy, rel_path)
+        if has_legacy:
+            try:
+                self._file_manager.remove_file("local", legacy)
+                self._logger.info("F1Sisyphus: removed the old outline %s (rebuilt as %s)", legacy, rel_path)
+            except Exception as exc:  # noqa: BLE001 - a stale extra file is harmless
+                self._logger.warning("F1Sisyphus: could not remove the old outline %s: %s", legacy, exc)
+        return rel_path
 
+    def _adopt_legacy_circuit(self, legacy, rel_path):
+        try:
+            self._file_manager.move_file("local", legacy, rel_path)
+            self._logger.info("F1Sisyphus: renamed the circuit outline %s -> %s", legacy, rel_path)
+            return rel_path
+        except Exception as exc:  # noqa: BLE001 - the old file still draws fine
+            self._logger.warning("F1Sisyphus: could not rename %s (%s); using it as is", legacy, exc)
+            return legacy
+
+    def _circuit_label(self, race_info):
+        """'ABU DHABI GP' for a race whose meeting_name is known, else None."""
+        if not race_info or not self._settings.get_boolean(["draw_circuit_name"]):
+            return None
+        return lettering.gp_label(race_info.get("meeting_name"))
+
+    def _build_circuit_file(self, circuit_key, rel_path, race_info=None):
         now_utc = datetime.datetime.now(datetime.timezone.utc)
         table_bounds = (
             float(self._settings.get(["table_min_x"])),
@@ -549,6 +610,8 @@ class F1SisyphusPlugin(
             self._settings.get_boolean(["flip_x"]),
             self._settings.get_boolean(["flip_y"]),
             self._settings.get_int(["circuit_feedrate"]),
+            label=self._circuit_label(race_info),
+            report=lambda note: self._logger.info("F1Sisyphus: %s: %s", rel_path, note),
         )
         self._file_manager.add_file(
             "local",
@@ -558,7 +621,6 @@ class F1SisyphusPlugin(
             ),
             allow_overwrite=True,
         )
-        return rel_path
 
     # ----------------------------------------- phase 2: DRAW_CIRCUIT -> WAIT_FOR_LIVE
     def _enter_wait_for_live(self):
@@ -699,6 +761,16 @@ class F1SisyphusPlugin(
             self._logger.warning("F1Sisyphus: could not read the outline bounds from %s: %s", path, exc)
             return None
         return circuit.parse_bounds_header(head)
+
+    def _read_head(self, path, lines=5):
+        """First lines of a local file, "" when it can't be read."""
+        try:
+            with io.open(self._file_manager.path_on_disk("local", path), "r", encoding="utf-8",
+                         errors="replace") as fh:
+                return "".join(fh.readline() for _ in range(lines))
+        except Exception as exc:  # noqa: BLE001 - unreadable -> treated as not ours, kept
+            self._logger.warning("F1Sisyphus: could not read %s: %s", path, exc)
+            return ""
 
     def _calibrate_bounds(self, upcoming):
         session_key = self._live_session_key(upcoming)
@@ -982,8 +1054,27 @@ class F1SisyphusPlugin(
             return dict(cached)
         return None
 
+    def _add_meeting_name(self, next_race):
+        """Adds meeting_name ('Abu Dhabi Grand Prix', written beside the
+        outline) to a race from the sessions endpoint, which lacks it: from
+        the cache when it is the same meeting, else from OpenF1's meetings."""
+        meeting_key = next_race.get("meeting_key")
+        if next_race.get("meeting_name") or not meeting_key:
+            return
+        cached = self._settings.get(["next_race_cache"]) or {}
+        if cached.get("meeting_name") and cached.get("meeting_key") == meeting_key:
+            next_race["meeting_name"] = cached["meeting_name"]
+            return
+        try:
+            meeting = OpenF1Client(PUBLIC_OPENF1).get_meeting(meeting_key)
+        except OpenF1Error as exc:
+            self._logger.warning("F1Sisyphus: could not look up the Grand Prix name: %s", exc)
+            return
+        if meeting and meeting.get("meeting_name"):
+            next_race["meeting_name"] = meeting["meeting_name"]
+
     def _remember_next_race(self, next_race):
-        keep = ("session_key", "meeting_key", "circuit_key", "circuit_short_name",
+        keep = ("session_key", "meeting_key", "meeting_name", "circuit_key", "circuit_short_name",
                 "country_name", "location", "date_start", "date_end", "year")
         cached = {k: next_race.get(k) for k in keep if next_race.get(k) is not None}
         with self._lock:
@@ -1040,6 +1131,7 @@ class F1SisyphusPlugin(
             timespec = shelly.to_timespec(wake_local)
             calls = shelly.build_wake_schedule_calls(switch_id, script_id)
             race_name = "F1-{}".format(next_race.get("country_name", "Unknown"))
+            self._add_meeting_name(next_race)
             self._remember_next_race(next_race)
 
             if dry:
@@ -1055,20 +1147,22 @@ class F1SisyphusPlugin(
                 log = self._logger.debug if action == "unchanged" else self._logger.info
                 log("F1Sisyphus: schedule %s %s: %s wake=%s (%s)", new_id, action, race_name, wake_local, reason)
 
-        self._prebuild_circuit(next_race.get("circuit_key"))
+        self._prebuild_circuit(next_race)
         return next_race
 
-    def _prebuild_circuit(self, circuit_key):
+    def _prebuild_circuit(self, next_race):
+        circuit_key = (next_race or {}).get("circuit_key")
         if not circuit_key or self._settings.get(["circuit_key_override"]):
             return
-        circuits_folder = self._settings.get(["circuits_folder"])
-        if self._file_manager.file_exists("local", circuit.circuit_cache_path(circuits_folder, circuit_key)):
+        named, _ = self._circuit_paths(circuit_key, next_race)
+        if self._file_manager.file_exists("local", named):
             return
         try:
-            path = self._get_or_build_circuit_path(circuit_key)
-            self._logger.info("F1Sisyphus: pre-built the circuit outline %s", path)
+            path = self._get_or_build_circuit_path(circuit_key, next_race, fresh=True)
         except (CircuitError, OpenF1Error) as exc:
             self._logger.warning("F1Sisyphus: could not pre-build circuit %s yet: %s", circuit_key, exc)
+        else:
+            self._logger.info("F1Sisyphus: circuit outline ready: %s", path)
 
     def _park_sandtable(self):
         """Ask octoprint_sandtable to move the carriage away from the table

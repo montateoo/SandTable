@@ -191,6 +191,10 @@ def plugin(monkeypatch):
         def get_race_control(self, session_key, date_gt=None):
             return upcoming.get("race_control", [])
 
+        def get_meeting(self, meeting_key):
+            upcoming.setdefault("meeting_lookups", []).append(meeting_key)
+            return {"meeting_key": meeting_key, "meeting_name": "Abu Dhabi Grand Prix"}
+
     monkeypatch.setattr(f1, "OpenF1Client", FakeOpenF1)
 
     p = f1.F1SisyphusPlugin()
@@ -201,7 +205,7 @@ def plugin(monkeypatch):
         bridge_host="192.168.1.38", bridge_http_port=8081, bridge_active_hours=5,
         live_location_api_base="http://192.168.1.38:8081/v1",
         wait_for_live_grace_minutes=150, wait_for_live_fallback_minutes=240,
-        circuits_folder="circuits", table_min_x=0, table_max_x=200, table_min_y=0, table_max_y=200,
+        circuits_folder="circuits", draw_circuit_name=True, table_min_x=0, table_max_x=200, table_min_y=0, table_max_y=200,
         margin=10, feedrate=6000, min_move=0.4, off_delay_seconds=60, shutdown_pi=False,
         nano_f1_lights_enabled=False, flag_poll_every_ticks=1, driver_number=12,
         live_poll_interval=3, no_data_timeout_seconds=3600, race_duration_safety_cap_minutes=180,
@@ -308,3 +312,142 @@ def test_live_points_are_clamped_to_the_table(plugin):
     plugin._bounds = (0.0, 100.0, 0.0, 100.0)
     plugin._handle_point({"x": 400.0, "y": -300.0})  # far outside the calibrated track
     assert plugin.sent == ["G1 X200.00 Y0.00 F6000"]
+
+
+# --- circuit outline files are named after the circuit and its location ---
+
+PLUGIN_OUTLINE = "G1 X159.69 Y55.70 F3000\nG1 X154.01 Y60.33 F3000\n"  # 0.1.x output, like 4.gcode
+CUSTOM_DRAWING = ";\n; File name: '70'\n; File type: gcode\n;\nG1 X1 Y1\n"  # another tool, like 19.gcode
+
+
+class FakeFiles(object):
+    def __init__(self, *paths, **kwargs):
+        import tempfile
+        self.paths = set(paths)
+        self.contents = kwargs.get("contents", {})
+        self.dir = tempfile.mkdtemp()
+        self.moves = []
+        self.added = []
+        self.removed = []
+
+    def file_exists(self, storage, path):
+        return path in self.paths
+
+    def move_file(self, storage, source, destination):
+        self.paths.remove(source)
+        self.paths.add(destination)
+        self.moves.append((source, destination))
+
+    def add_file(self, storage, path, stream, allow_overwrite=False):
+        self.paths.add(path)
+        self.added.append(path)
+
+    def path_on_disk(self, storage, path):
+        disk = os.path.join(self.dir, path.replace("/", "_"))
+        with open(disk, "w", encoding="utf-8") as fh:
+            fh.write(self.contents.get(path, PLUGIN_OUTLINE))
+        return disk
+
+    def remove_file(self, storage, path):
+        self.paths.remove(path)
+        self.removed.append(path)
+
+
+YAS = dict(ABU_DHABI, circuit_short_name="Yas Marina Circuit", location="Yas Marina")
+
+
+YAS_FILE = "circuits/yas-marina-circuit_yas-marina.gcode"
+
+
+def _capture_builds(monkeypatch, fail=None):
+    labels = []
+
+    def build(*args, **kwargs):
+        if fail:
+            raise fail
+        labels.append(kwargs.get("label"))
+        return "G1 X1 Y1\n"
+    monkeypatch.setattr(f1.circuit, "build_circuit_gcode", build)
+    return labels
+
+
+def test_keeper_rebuilds_an_older_outline_with_the_grand_prix_name(plugin, monkeypatch):
+    plugin._file_manager = files = FakeFiles("circuits/70.gcode")
+    labels = _capture_builds(monkeypatch)
+    plugin.upcoming["race"] = dict(YAS)
+    plugin._ensure_next_race_schedule(reason="test")
+    assert labels == ["ABU DHABI GP"]
+    assert files.added == [YAS_FILE] and files.removed == ["circuits/70.gcode"] and files.moves == []
+
+
+def test_keeper_keeps_a_drawing_made_with_another_tool(plugin, monkeypatch):
+    plugin._file_manager = files = FakeFiles("circuits/70.gcode", contents={"circuits/70.gcode": CUSTOM_DRAWING})
+    labels = _capture_builds(monkeypatch)
+    plugin.upcoming["race"] = dict(YAS)
+    plugin._ensure_next_race_schedule(reason="test")
+    assert labels == [] and files.added == [] and files.removed == []
+    assert files.moves == [("circuits/70.gcode", YAS_FILE)]  # renamed, content untouched
+
+
+def test_keeper_renames_the_older_outline_when_openf1_cannot_rebuild_it(plugin, monkeypatch):
+    plugin._file_manager = files = FakeFiles("circuits/70.gcode")
+    _capture_builds(monkeypatch, fail=f1.CircuitError("OpenF1 locked"))
+    plugin.upcoming["race"] = dict(YAS)
+    plugin._ensure_next_race_schedule(reason="test")
+    assert files.moves == [("circuits/70.gcode", YAS_FILE)] and files.added == []
+
+
+def test_race_day_renames_an_older_outline_instead_of_rebuilding(plugin, monkeypatch):
+    plugin._file_manager = files = FakeFiles("circuits/70.gcode")
+    monkeypatch.setattr(f1.circuit, "build_circuit_gcode", lambda *a, **k: pytest.fail("rebuilt"))
+    plugin.upcoming["race"] = dict(YAS)
+    printed = []
+    plugin._printer.select_file = lambda path, sd, printAfterSelect=False: printed.append(path)
+    plugin._begin_draw_circuit()
+    assert files.moves == [("circuits/70.gcode", YAS_FILE)]
+    assert printed == [YAS_FILE] and files.added == []
+
+
+def test_keeper_caches_the_grand_prix_name_and_looks_it_up_once(plugin):
+    plugin._ensure_next_race_schedule(reason="first")
+    plugin._ensure_next_race_schedule(reason="second")
+    assert plugin._settings.values["next_race_cache"]["meeting_name"] == "Abu Dhabi Grand Prix"
+    assert plugin.upcoming["meeting_lookups"] == [1302]
+
+
+def test_race_day_build_still_gets_the_cached_name(plugin, monkeypatch):
+    plugin._file_manager = FakeFiles()
+    labels = _capture_builds(monkeypatch)
+    plugin._settings.values["next_race_cache"] = dict(YAS, meeting_name="Abu Dhabi Grand Prix")
+    plugin.upcoming["race"] = dict(YAS)  # fresh from OpenF1: no meeting_name
+    plugin._printer.select_file = lambda path, sd, printAfterSelect=False: None
+    plugin._begin_draw_circuit()
+    assert labels == ["ABU DHABI GP"]
+
+
+def test_no_name_when_switched_off(plugin, monkeypatch):
+    plugin._file_manager = FakeFiles()
+    labels = _capture_builds(monkeypatch)
+    plugin._settings.values["draw_circuit_name"] = False
+    plugin.upcoming["race"] = dict(YAS)
+    plugin._ensure_next_race_schedule(reason="test")
+    assert labels == [None]
+
+
+def test_new_outline_is_built_under_the_circuit_name(plugin, monkeypatch):
+    plugin._file_manager = files = FakeFiles()
+    monkeypatch.setattr(f1.circuit, "build_circuit_gcode", lambda *a, **k: "G1 X1 Y1\n")
+    plugin.upcoming["race"] = dict(YAS)
+    plugin._ensure_next_race_schedule(reason="test")
+    assert files.added == ["circuits/yas-marina-circuit_yas-marina.gcode"]
+    assert files.moves == []
+
+
+def test_override_to_another_circuit_is_named_after_its_key(plugin, monkeypatch):
+    plugin._file_manager = files = FakeFiles()
+    monkeypatch.setattr(f1.circuit, "build_circuit_gcode", lambda *a, **k: "G1 X1 Y1\n")
+    plugin.upcoming["race"] = dict(YAS)
+    plugin._settings.values["circuit_key_override"] = 19  # Austria: Yas Marina names would be wrong
+    plugin._printer.select_file = lambda path, sd, printAfterSelect=False: None
+    plugin._begin_draw_circuit()
+    assert files.added == ["circuits/19.gcode"]

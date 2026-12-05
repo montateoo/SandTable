@@ -91,6 +91,21 @@ def test_circuit_cache_path_builds_expected_path():
     assert circuit.circuit_cache_path("circuits", 19) == "circuits/19.gcode"
 
 
+@pytest.mark.parametrize("name, location, expected", [
+    ("Yas Marina Circuit", "Yas Marina", "yas-marina-circuit_yas-marina"),
+    ("Singapore", "Marina Bay", "singapore_marina-bay"),
+    ("Monza", "Monza", "monza"),                      # same words: once
+    ("Montreal", "Montréal", "montreal"),             # accents dropped
+    ("Interlagos", "São Paulo", "interlagos_sao-paulo"),
+    ("Spa-Francorchamps", "Spa-Francorchamps", "spa-francorchamps"),
+    (None, None, "70"),                               # no names: the key
+    ("", "Yas Marina", "yas-marina"),
+])
+def test_circuit_files_are_named_after_circuit_and_location(name, location, expected):
+    assert circuit.circuit_file_stem(70, name, location) == expected
+    assert circuit.circuit_cache_path("circuits", 70, name, location) == "circuits/{}.gcode".format(expected)
+
+
 # --- build_circuit_gcode orchestration (fixture-backed, not a live client) ---
 class FakeOpenF1:
     def __init__(self, past_race=None, laps=None, points=None):
@@ -197,3 +212,69 @@ def test_parse_bounds_header_absent_or_bad():
 def test_clamp_to_table():
     assert circuit.clamp_to_table(-5, 250, 0, 200, 0, 200) == (0, 200)
     assert circuit.clamp_to_table(50, 60, 0, 200, 0, 200) == (50, 60)
+
+
+# --- Grand Prix name beside the outline (added 2026-12-05) ---------------------
+import math  # noqa: E402
+
+REAL_TABLE = (0, 370, 0, 400)
+
+
+def _tall_lap_client():
+    """A lap shaped like a tall ellipse (Yas Marina-ish): free strips left and right."""
+    points = []
+    for i in range(120):
+        a = 2 * math.pi * i / 120
+        points.append({"date": "2026-06-28T13:00:{:02d}.{:03d}Z".format(10 + i // 4, (i % 4) * 250),
+                       "x": 1000 * math.cos(a), "y": 3000 * math.sin(a)})
+    return FakeOpenF1(
+        past_race={"session_key": 1},
+        laps=[{"date_start": "2026-06-28T13:00:00Z", "lap_duration": 80.0, "is_pit_out_lap": False}],
+        points=points,
+    )
+
+
+def _g1(gcode):
+    out = []
+    for line in gcode.splitlines():
+        if line.startswith("G1 "):
+            x, y = line.split()[1:3]
+            out.append((float(x[1:]), float(y[1:])))
+    return out
+
+
+def test_label_is_written_before_an_unchanged_outline():
+    plain = circuit.build_circuit_gcode(_tall_lap_client(), 70, 1, None, REAL_TABLE, 10, False, False, 3000)
+    notes = []
+    labelled = circuit.build_circuit_gcode(_tall_lap_client(), 70, 1, None, REAL_TABLE, 10, False, False, 3000,
+                                           label="ABU DHABI GP", report=notes.append)
+    header, _, outline = plain.partition("\n")
+    lines = labelled.splitlines()
+    assert lines[0] == header                                  # live tracking reads the same bounds
+    assert circuit.parse_bounds_header(labelled) == circuit.parse_bounds_header(plain)
+    assert lines[1] == circuit.LABEL_TAG + "ABU DHABI GP"
+    assert labelled.endswith(outline)                           # the outline's moves are untouched
+    assert len(_g1(labelled)) > len(_g1(plain)) + 50            # ... after the name
+    for x, y in _g1(labelled):
+        assert 10 - 1e-6 <= x <= 360 + 1e-6 and 10 - 1e-6 <= y <= 390 + 1e-6
+    assert notes and "left strip" in notes[0]
+
+
+def test_label_that_does_not_fit_is_left_out():
+    plain = circuit.build_circuit_gcode(_tall_lap_client(), 70, 1, None, REAL_TABLE, 10, False, False, 3000)
+    notes = []
+    labelled = circuit.build_circuit_gcode(_tall_lap_client(), 70, 1, None, REAL_TABLE, 10, False, False, 3000,
+                                           label="BARCELONA CATALUNYA GRAND PRIX OF SPAIN", report=notes.append)
+    assert labelled == plain
+    assert "left out" in notes[0]
+
+
+@pytest.mark.parametrize("head, ours", [
+    (circuit.bounds_header((0, 1, 0, 1)) + "G1 X1.00 Y2.00 F3000\n", True),
+    ("G1 X159.69 Y55.70 F3000\nG1 X154.01 Y60.33 F3000\n", True),          # 0.1.x outline (4.gcode)
+    (";\n; File name: '19'\n; File type: gcode\n;\n", False),             # another tool (19/2.gcode)
+    ("G1 F2000\nG1 X191.000 Y200.000\nG1 X191.073 Y200.300\n", False),   # another tool (7.gcode)
+    ("", False),
+])
+def test_is_plugin_outline(head, ours):
+    assert circuit.is_plugin_outline(head) is ours

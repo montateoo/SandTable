@@ -3,7 +3,7 @@ import setuptools
 plugin_identifier = "f1sisyphus"
 plugin_package = "octoprint_f1sisyphus"
 plugin_name = "OctoPrint-F1Sisyphus"
-plugin_version = "0.2.0"
+plugin_version = "0.2.2"
 plugin_description = (
     "Traces your favourite F1 driver's live on-track position onto a Sisyphus "
     "sand table during race weekends, using the OpenF1 API."
