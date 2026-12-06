@@ -65,6 +65,15 @@ PUBLIC_OPENF1 = "https://api.openf1.org/v1"
 SCHEDULE_FIRST_CHECK_SECONDS = 180
 CLOCK_TOLERANCE_SECONDS = 300
 
+# Race day, eraser -> circuit (added 2026-12-06): how often the eraser cut-off
+# is checked, how long a cancelled eraser gets to report it stopped, and how
+# long OctoPrint gets to go back to "Operational" before the circuit is loaded
+# (select_file quietly does nothing while it is still finishing).
+ERASER_WATCH_SECONDS = 5.0
+ERASER_STOP_WAIT_SECONDS = 120.0
+PRINTER_IDLE_WAIT_SECONDS = 60.0
+PRINTER_IDLE_STABLE_SECONDS = 1.0
+
 # OpenF1 race_control `flag` values (category="Flag") mapped to nanoled's
 # SOLID:<name> colors. BLUE (let-a-leader-past) is informational, not a
 # race-state flag, so it's deliberately absent here and ignored.
@@ -99,6 +108,7 @@ class F1SisyphusPlugin(
         self._tracking_started_at = None
         self._points_drawn = 0
         self._current_circuit_path = None
+        self._current_eraser_path = None
         self._last_error = None
         self._next_scheduled_race = None
         self._openf1 = None
@@ -171,6 +181,16 @@ class F1SisyphusPlugin(
             circuit_feedrate=3000,
             # Write the Grand Prix name ("ABU DHABI GP") beside new outlines.
             draw_circuit_name=True,
+            # Race day: wipe the table with SandTable's next eraser before the
+            # circuit, unless the race starts in less than
+            # eraser_min_minutes_before_race. An eraser still running
+            # eraser_cutoff_minutes_before_race before the start is stopped.
+            erase_before_circuit=True,
+            eraser_feedrate=2000,  # SandTable's own (wiper_2 has no F of its own)
+            eraser_min_minutes_before_race=35,
+            eraser_cutoff_minutes_before_race=10,
+            # Nothing moves until SandTable's boot-safety escape + homing is done.
+            sandtable_safety_timeout_seconds=600,
             feedrate=6000,
             table_min_x=0,
             table_max_x=200,
@@ -260,7 +280,10 @@ class F1SisyphusPlugin(
             with self._lock:
                 phase = self._phase
                 replay_path = self._replay_path
-            if phase == race.PHASE_DRAW_CIRCUIT and self._is_our_print(payload):
+                eraser = self._current_eraser_path
+            if phase == race.PHASE_ERASE and _print_is(payload, eraser):
+                self._run_bg(self._after_eraser, "finished")
+            elif phase == race.PHASE_DRAW_CIRCUIT and self._is_our_print(payload):
                 self._run_bg(self._enter_wait_for_live)
             elif replay_path and self._print_matches(payload, replay_path):
                 with self._lock:
@@ -269,8 +292,17 @@ class F1SisyphusPlugin(
                 self._logger.info("F1Sisyphus: replay finished")
         elif event in (Events.PRINT_CANCELLED, Events.PRINT_FAILED):
             with self._lock:
+                phase = self._phase
                 replay_path = self._replay_path
-            if replay_path and self._print_matches(payload, replay_path):
+                eraser = self._current_eraser_path
+                outline = self._current_circuit_path
+            # One cancel sends both events: the phase check in the handlers
+            # acts on the first only.
+            if phase == race.PHASE_ERASE and _print_is(payload, eraser):
+                self._run_bg(self._after_eraser, "stopped ({})".format(event))
+            elif phase == race.PHASE_DRAW_CIRCUIT and _print_is(payload, outline):
+                self._run_bg(self._circuit_print_stopped, event)
+            elif replay_path and self._print_matches(payload, replay_path):
                 with self._lock:
                     self._replay_running = False
                     self._replay_path = None
@@ -282,6 +314,7 @@ class F1SisyphusPlugin(
                 replay_was_running = self._replay_running
                 self._replay_running = False
                 self._replay_path = None
+                self._current_eraser_path = None
             if phase != race.PHASE_IDLE:
                 self._cancel_timers()
                 self._stop_with_error("printer event: {}".format(event))
@@ -310,6 +343,7 @@ class F1SisyphusPlugin(
             self._phase = race.PHASE_IDLE
             self._upcoming_session = None
             self._current_circuit_path = None
+            self._current_eraser_path = None
         self._cancel_timers()
         if self._printer.is_printing():
             self._printer.cancel_print()
@@ -335,7 +369,7 @@ class F1SisyphusPlugin(
     # ---------------------------------------------- phase 1: IDLE -> DRAW_CIRCUIT
     def _begin_draw_circuit(self):
         self._activate_bridge()
-        now_utc = datetime.datetime.now(datetime.timezone.utc)
+        now_utc = _utcnow()
         circuit_key_override = self._settings.get(["circuit_key_override"])
         session_key_override = self._settings.get(["session_key"])
         if session_key_override == "latest":
@@ -368,27 +402,225 @@ class F1SisyphusPlugin(
             self._upcoming_session = upcoming
 
         circuit_key = upcoming.get("circuit_key")
+        path = None
         if not circuit_key:
             self._logger.warning(
                 "F1Sisyphus: no circuit_key available (no upcoming race and no override); skipping circuit draw"
             )
+        else:
+            # Name the file after the race's circuit -- unless an override points
+            # at another circuit than the race's own.
+            names = next_race if next_race and str(next_race.get("circuit_key")) == str(circuit_key) else None
+            try:
+                path = self._get_or_build_circuit_path(circuit_key, names)
+            except (CircuitError, OpenF1Error) as exc:
+                self._logger.warning("F1Sisyphus: circuit draw skipped (%s); proceeding to wait-for-live", exc)
+
+        # Nothing moves before SandTable's boot-safety escape + homing is done:
+        # on 2026-12-06 the circuit started while it was still settling, and
+        # its first 465 lines (the GP name, 40% of the outline) were lost.
+        if not self._sandtable_safe_to_move():
+            return
+        if path is None:
             self._enter_wait_for_live()
             return
-
-        # Name the file after the race's circuit -- unless an override points
-        # at another circuit than the race's own.
-        names = next_race if next_race and str(next_race.get("circuit_key")) == str(circuit_key) else None
-        try:
-            path = self._get_or_build_circuit_path(circuit_key, names)
-        except (CircuitError, OpenF1Error) as exc:
-            self._logger.warning("F1Sisyphus: circuit draw skipped (%s); proceeding to wait-for-live", exc)
-            self._enter_wait_for_live()
-            return
-
         with self._lock:
+            if self._phase != race.PHASE_DRAW_CIRCUIT:
+                return  # stopped meanwhile
             self._current_circuit_path = path
+        if not self._start_eraser(upcoming):
+            self._print_circuit()
+
+    def _sandtable_helper(self, name):
+        """One of octoprint_sandtable's helper functions, or None (older
+        SandTable or not loaded: everything here is a soft dependency)."""
+        try:
+            helpers = self._plugin_manager.get_helpers("sandtable", name)
+        except Exception:
+            return None
+        return helpers.get(name) if helpers else None
+
+    def _sandtable_safe_to_move(self):
+        """Wait for SandTable's boot safety. False when the race cycle should
+        not move the ball: stopped meanwhile, or the escape + homing failed
+        (position unknown: then race day ends here, nothing is drawn or traced,
+        the table powers off and the next race is still scheduled)."""
+        wait = self._sandtable_helper("wait_until_safe")
+        if wait is None:
+            self._logger.info("F1Sisyphus: SandTable has no boot-safety helper: not waiting for it")
+            ok, why = True, None
+        else:
+            timeout = self._settings.get_int(["sandtable_safety_timeout_seconds"]) or 600
+            self._logger.info("F1Sisyphus: waiting for SandTable's boot-safety escape + homing before drawing")
+            try:
+                ok, why = wait(timeout)
+            except Exception as exc:
+                self._logger.exception("F1Sisyphus: SandTable boot-safety check failed")
+                ok, why = False, str(exc)
+        with self._lock:
+            if self._phase != race.PHASE_DRAW_CIRCUIT:
+                self._logger.info("F1Sisyphus: race cycle stopped while waiting for SandTable")
+                return False
+        if ok:
+            if why:
+                self._logger.info("F1Sisyphus: SandTable boot safety: %s; drawing", why)
+            return True
+        self._stop_with_error("SandTable boot safety: {}: not moving the ball, race day ends here".format(why))
+        self._enter_complete("SandTable boot safety failed")
+        return False
+
+    def _start_eraser(self, upcoming):
+        """Wipe the table with SandTable's next eraser before the circuit.
+        False when it is skipped (switched off, no time, no SandTable helper
+        or eraser file): then the caller prints the circuit straight away."""
+        if not self._settings.get_boolean(["erase_before_circuit"]):
+            return False
+        race_start = _race_start(upcoming)
+        now_utc = _utcnow()
+        min_minutes = self._settings.get_int(["eraser_min_minutes_before_race"])
+        if not race.eraser_allowed(now_utc, race_start, 35 if min_minutes is None else min_minutes):
+            self._logger.info("F1Sisyphus: the race starts at %s UTC: no time for the eraser, circuit first",
+                              race_start.strftime("%H:%M"))
+            return False
+        pick = self._sandtable_helper("next_eraser")
+        if pick is None:
+            self._logger.info("F1Sisyphus: SandTable has no eraser helper: circuit without wiping first")
+            return False
+        try:
+            eraser = pick()
+        except Exception:
+            self._logger.exception("F1Sisyphus: could not pick an eraser")
+            return False
+        if not eraser:
+            self._logger.warning("F1Sisyphus: SandTable's eraser folder is empty: circuit without wiping first")
+            return False
+        with self._lock:
+            if self._phase != race.PHASE_DRAW_CIRCUIT:
+                return True  # stopped meanwhile: nothing more to do
+            self._phase = race.enter_erase(self._phase)
+            self._current_eraser_path = eraser
+        cutoff_minutes = self._settings.get_int(["eraser_cutoff_minutes_before_race"])
+        cutoff = race.eraser_cutoff(race_start, 10 if cutoff_minutes is None else cutoff_minutes)
+        self._logger.info("F1Sisyphus: wiping the table first: %s%s", eraser,
+                          " (stopped at {} UTC if still running)".format(cutoff.strftime("%H:%M")) if cutoff else "")
+        try:
+            # Most eraser files set no feedrate: GRBL's is undefined after a
+            # reset (SandTable sends the same line before each of its files).
+            self._printer.commands("G1 F{}".format(self._settings.get_int(["eraser_feedrate"]) or 2000))
+            self._printer.select_file(eraser, False, printAfterSelect=True)
+        except Exception:
+            self._logger.exception("F1Sisyphus: could not start the eraser %s: circuit without it", eraser)
+            with self._lock:
+                self._current_eraser_path = None
+                if self._phase == race.PHASE_ERASE:
+                    _, self._phase = race.advance_on_erase_done(self._phase)
+            return False
+        if cutoff is not None:
+            t = threading.Thread(target=self._eraser_watchdog, args=(eraser, cutoff), name="f1sisyphus-eraser")
+            t.daemon = True
+            t.start()
+        return True
+
+    def _eraser_watchdog(self, eraser, cutoff):
+        """Stop an eraser that is still running at `cutoff` (UTC): the circuit
+        and the race start matter more than a fully wiped table."""
+        while True:
+            with self._lock:
+                if self._phase != race.PHASE_ERASE or self._current_eraser_path != eraser:
+                    return
+            if _utcnow() >= cutoff:
+                break
+            time.sleep(ERASER_WATCH_SECONDS)
+        self._logger.warning("F1Sisyphus: eraser %s still running at %s UTC: stopping it to draw the circuit",
+                             eraser, cutoff.strftime("%H:%M"))
+        try:
+            if self._printer.is_printing():
+                self._printer.cancel_print()  # -> PrintCancelled -> _after_eraser
+        except Exception:
+            self._logger.exception("F1Sisyphus: could not stop the eraser")
+        deadline = time.monotonic() + ERASER_STOP_WAIT_SECONDS
+        while time.monotonic() < deadline:
+            with self._lock:
+                if self._phase != race.PHASE_ERASE or self._current_eraser_path != eraser:
+                    return
+            time.sleep(min(ERASER_WATCH_SECONDS, 1.0))
+        self._after_eraser("cut off (no stop event)")
+
+    def _after_eraser(self, how):
+        with self._lock:
+            if self._phase != race.PHASE_ERASE:
+                return  # the twin event of a cancel, or stopped meanwhile
+            _, self._phase = race.advance_on_erase_done(self._phase)
+            eraser, self._current_eraser_path = self._current_eraser_path, None
+        self._logger.info("F1Sisyphus: eraser %s %s: now the circuit", eraser, how)
+        self._print_circuit(after_eraser=True)
+
+    def _print_circuit(self, after_eraser=False):
+        with self._lock:
+            if self._phase != race.PHASE_DRAW_CIRCUIT:
+                return
+            path = self._current_circuit_path
+        if after_eraser:
+            if not self._wait_printer_idle(PRINTER_IDLE_WAIT_SECONDS):
+                self._logger.warning("F1Sisyphus: printer still busy after the eraser: loading the circuit anyway")
+            moves = self._edge_return_moves()
+            if moves:
+                self._logger.info("F1Sisyphus: back to the home corner along the table edge (%d moves)", len(moves))
+                self._printer.commands(moves)
         self._logger.info("F1Sisyphus: printing circuit outline %s", path)
-        self._printer.select_file(path, False, printAfterSelect=True)
+        try:
+            self._printer.select_file(path, False, printAfterSelect=True)
+        except Exception as exc:
+            self._logger.warning("F1Sisyphus: could not print the circuit outline (%s): waiting for the race "
+                                 "without it", exc)
+            self._enter_wait_for_live()
+
+    def _circuit_print_stopped(self, event):
+        with self._lock:
+            if self._phase != race.PHASE_DRAW_CIRCUIT:
+                return
+        self._logger.warning("F1Sisyphus: circuit outline print %s: waiting for the race without it", event)
+        self._enter_wait_for_live()
+
+    def _edge_return_moves(self):
+        """Circuit files start from the home corner (where boot homing leaves
+        the ball); after an eraser it is wherever the eraser stopped."""
+        where = self._sandtable_helper("commanded_position")
+        try:
+            pos = where() if where else None
+        except Exception:
+            self._logger.exception("F1Sisyphus: could not ask SandTable where the ball is")
+            pos = None
+        if pos is None:
+            self._logger.info("F1Sisyphus: ball position unknown after the eraser: the circuit starts from there")
+            return []
+        return circuit.edge_return_moves(pos, self._table_bounds(), self._settings.get_int(["circuit_feedrate"]) or 3000)
+
+    def _wait_printer_idle(self, timeout):
+        """OctoPrint back to plain "Operational" (not printing, finishing,
+        cancelling or paused) for a second: select_file is a silent no-op before."""
+        busy_checks = [getattr(self._printer, name, None)
+                       for name in ("is_printing", "is_paused", "is_pausing", "is_cancelling", "is_finishing")]
+        deadline = time.monotonic() + timeout
+        idle_since = None
+        while time.monotonic() < deadline:
+            idle = self._printer.is_operational() and not any(check() for check in busy_checks if check)
+            if not idle:
+                idle_since = None
+            elif idle_since is None:
+                idle_since = time.monotonic()
+            elif time.monotonic() - idle_since >= PRINTER_IDLE_STABLE_SECONDS:
+                return True
+            time.sleep(0.25)
+        return False
+
+    def _table_bounds(self):
+        return (
+            float(self._settings.get(["table_min_x"])),
+            float(self._settings.get(["table_max_x"])),
+            float(self._settings.get(["table_min_y"])),
+            float(self._settings.get(["table_max_y"])),
+        )
 
     # ------------------------------------------------------------- race replay
     def start_replay(self, session_key=None, driver_number=None, target_points=None):
@@ -593,7 +825,7 @@ class F1SisyphusPlugin(
         return lettering.gp_label(race_info.get("meeting_name"))
 
     def _build_circuit_file(self, circuit_key, rel_path, race_info=None):
-        now_utc = datetime.datetime.now(datetime.timezone.utc)
+        now_utc = _utcnow()
         table_bounds = (
             float(self._settings.get(["table_min_x"])),
             float(self._settings.get(["table_max_x"])),
@@ -624,15 +856,14 @@ class F1SisyphusPlugin(
 
     # ----------------------------------------- phase 2: DRAW_CIRCUIT -> WAIT_FOR_LIVE
     def _enter_wait_for_live(self):
-        now_utc = datetime.datetime.now(datetime.timezone.utc)
+        now_utc = _utcnow()
         with self._lock:
+            if self._phase != race.PHASE_DRAW_CIRCUIT:
+                return  # stopped meanwhile, or already waiting
             _, phase = race.advance_on_draw_done(self._phase)
             self._phase = phase
             upcoming = self._upcoming_session or {}
-        try:
-            race_start = _parse_iso_utc(upcoming["date_start"]) if upcoming.get("date_start") else None
-        except ValueError:
-            race_start = None
+        race_start = _race_start(upcoming)
         deadline = race.wait_for_live_deadline(
             race_start, now_utc,
             self._settings.get_int(["wait_for_live_grace_minutes"]) or 150,
@@ -662,7 +893,7 @@ class F1SisyphusPlugin(
             live = self._check_session_live(upcoming)
 
         if not live:
-            if deadline and datetime.datetime.now(datetime.timezone.utc) > deadline:
+            if deadline and _utcnow() > deadline:
                 with self._lock:
                     timer = self._wait_timer
                     self._wait_timer = None
@@ -696,7 +927,7 @@ class F1SisyphusPlugin(
         session_key = self._live_session_key(upcoming)
         if not session_key:
             return False
-        now_utc = datetime.datetime.now(datetime.timezone.utc)
+        now_utc = _utcnow()
         date_gt = (now_utc - datetime.timedelta(seconds=120)).isoformat(timespec="microseconds")
         try:
             points = self._get_location_client().get_location(
@@ -1038,6 +1269,7 @@ class F1SisyphusPlugin(
             self._phase = race.PHASE_IDLE
             self._upcoming_session = None
             self._current_circuit_path = None
+            self._current_eraser_path = None
 
     # ------------------------------------------------------ schedule keeper
     def _cached_race_for(self, now_utc):
@@ -1107,7 +1339,7 @@ class F1SisyphusPlugin(
                                      time.time() - shelly_unix)
                 return False
 
-            now_utc = datetime.datetime.now(datetime.timezone.utc)
+            now_utc = _utcnow()
             # Scheduling always uses public OpenF1 (the bridge may be dormant).
             next_race = OpenF1Client(PUBLIC_OPENF1).get_upcoming_race(
                 now_utc + datetime.timedelta(minutes=lead))
@@ -1169,9 +1401,9 @@ class F1SisyphusPlugin(
         edges before power goes, so the next power-on doesn't start next to
         the frame. Soft dependency: older SandTable versions lack the helper."""
         try:
-            helpers = self._plugin_manager.get_helpers("sandtable", "park_for_power_off")
-            if helpers and "park_for_power_off" in helpers:
-                self._logger.info("F1Sisyphus: park before power-off: %s", helpers["park_for_power_off"]())
+            park = self._sandtable_helper("park_for_power_off")
+            if park:
+                self._logger.info("F1Sisyphus: park before power-off: %s", park())
         except Exception:
             self._logger.exception("F1Sisyphus: SandTable park failed; powering off anyway")
 
@@ -1331,6 +1563,7 @@ class F1SisyphusPlugin(
                 last_lap_lit=self._last_lap_lit,
                 replay_running=self._replay_running,
                 replay_path=self._replay_path,
+                eraser_path=self._current_eraser_path,
                 wait_deadline=self._wait_deadline.isoformat() if self._wait_deadline else None,
                 bridge=self._bridge_status,
             )
@@ -1340,6 +1573,26 @@ class F1SisyphusPlugin(
         can read race phase/circuit info in-process -- same pattern this plugin
         already consumes from nanoled."""
         return self._status()
+
+
+def _utcnow():
+    """The plugin's one clock (the tests freeze it)."""
+    return datetime.datetime.now(datetime.timezone.utc)
+
+
+def _race_start(upcoming):
+    """The race's scheduled start (aware UTC datetime), or None if unknown."""
+    try:
+        return _parse_iso_utc(upcoming["date_start"]) if (upcoming or {}).get("date_start") else None
+    except ValueError:
+        return None
+
+
+def _print_is(payload, path):
+    """Strict: the event names a file and it is `path` (one cancel sends a
+    PrintCancelled and a PrintFailed; the second must not end the next print)."""
+    done = (payload or {}).get("path") or (payload or {}).get("file") or ""
+    return bool(path and done) and os.path.basename(done) == os.path.basename(path)
 
 
 def _parse_iso_utc(date_str):

@@ -108,3 +108,38 @@ def test_wait_deadline_never_shorter_than_half_an_hour_after_entering():
     start = datetime.datetime(2026, 12, 6, 13, 0, tzinfo=UTC)
     late = datetime.datetime(2026, 12, 6, 15, 25, tzinfo=UTC)  # woke very late
     assert race.wait_for_live_deadline(start, late, 150, 240) == late + datetime.timedelta(minutes=30)
+
+
+# ---- eraser before the circuit (race day, added 2026-12-06)
+START = datetime.datetime(2026, 12, 6, 13, 0, tzinfo=datetime.timezone.utc)
+
+
+def test_erase_round_trip_from_draw_circuit():
+    assert race.enter_erase(race.PHASE_DRAW_CIRCUIT) == race.PHASE_ERASE
+    assert race.advance_on_erase_done(race.PHASE_ERASE) == (race.ACTION_DRAW_CIRCUIT, race.PHASE_DRAW_CIRCUIT)
+
+
+@pytest.mark.parametrize("phase", [race.PHASE_IDLE, race.PHASE_ERASE, race.PHASE_WAIT_FOR_LIVE, race.PHASE_TRACKING])
+def test_enter_erase_only_from_draw_circuit(phase):
+    with pytest.raises(ValueError):
+        race.enter_erase(phase)
+
+
+def test_advance_on_erase_done_wrong_phase_raises():
+    with pytest.raises(ValueError):
+        race.advance_on_erase_done(race.PHASE_DRAW_CIRCUIT)
+
+
+@pytest.mark.parametrize("minutes_left, allowed", [(58, True), (35, True), (34, False), (5, False), (-10, False)])
+def test_eraser_allowed_needs_time_before_the_start(minutes_left, allowed):
+    now = START - datetime.timedelta(minutes=minutes_left)
+    assert race.eraser_allowed(now, START, 35) is allowed
+
+
+def test_eraser_allowed_when_the_start_is_unknown():
+    assert race.eraser_allowed(START, None, 35) is True
+
+
+def test_eraser_cutoff():
+    assert race.eraser_cutoff(START, 10) == START - datetime.timedelta(minutes=10)
+    assert race.eraser_cutoff(None, 10) is None

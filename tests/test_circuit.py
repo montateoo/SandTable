@@ -278,3 +278,28 @@ def test_label_that_does_not_fit_is_left_out():
 ])
 def test_is_plugin_outline(head, ours):
     assert circuit.is_plugin_outline(head) is ours
+
+
+# ---- back home along the edges after an eraser (race day, added 2026-12-06)
+TABLE = (0, 370, 0, 400)
+
+
+@pytest.mark.parametrize("start, moves", [
+    ((0.0, 396.0), ["G1 X0.00 Y0.00 F3000"]),                             # wiper_2 ends top-left
+    ((367.035, 400.0), ["G1 X0.00 Y400.00 F3000", "G1 X0.00 Y0.00 F3000"]),  # wiper_1 ends top-right
+    ((365.0, 100.0), ["G1 X370.00 Y100.00 F3000", "G1 X370.00 Y0.00 F3000", "G1 X0.00 Y0.00 F3000"]),
+    ((150.0, 30.0), ["G1 X150.00 Y0.00 F3000", "G1 X0.00 Y0.00 F3000"]),
+    ((20.0, 200.0), ["G1 X0.00 Y200.00 F3000", "G1 X0.00 Y0.00 F3000"]),
+    ((0.0, 0.0), []),
+    ((400.0, -5.0), ["G1 X370.00 Y0.00 F3000", "G1 X0.00 Y0.00 F3000"]),  # outside: clamped first
+])
+def test_edge_return_moves(start, moves):
+    assert circuit.edge_return_moves(start, TABLE, 3000) == moves
+
+
+def test_edge_return_never_leaves_the_border():
+    for start in [(0, 396), (367, 400), (365, 100), (150, 30), (185, 200)]:
+        pts = [start] + [tuple(float(w[1:]) for w in m.split()[1:3])
+                         for m in circuit.edge_return_moves(start, TABLE, 3000)]
+        for (x0, y0), (x1, y1) in zip(pts[1:], pts[2:]):
+            assert (x0 == x1 and x0 in (0, 370)) or (y0 == y1 and y0 in (0, 400))

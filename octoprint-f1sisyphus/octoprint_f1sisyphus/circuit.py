@@ -233,6 +233,32 @@ def label_gcode(label, outline_points, table_bounds, margin, feedrate):
     return "\n".join(lines) + "\n", note
 
 
+def edge_return_moves(from_xy, table_bounds, feedrate):
+    """G-code moves that bring the ball from `from_xy` (where an eraser left
+    it) home to the bottom-left corner (min x, min y), where circuit files
+    start, along the table's edges: straight onto the nearest edge, then
+    round the border the short way. The new grooves stay at the edge instead
+    of crossing the freshly wiped sand. Empty when the ball is already home."""
+    min_x, max_x, min_y, max_y = (float(v) for v in table_bounds)
+    x = min(max(float(from_xy[0]), min_x), max_x)
+    y = min(max(float(from_xy[1]), min_y), max_y)
+    gaps = [("left", x - min_x), ("bottom", y - min_y), ("right", max_x - x), ("top", max_y - y)]
+    edge = min(gaps, key=lambda g: g[1])[0]  # ties go to the edge listed first
+    route = {
+        "left": [(min_x, y)],
+        "bottom": [(x, min_y)],
+        "right": [(max_x, y), (max_x, min_y)],
+        "top": [(x, max_y), (min_x, max_y)],
+    }[edge] + [(min_x, min_y)]
+    lines, here = [], (float(from_xy[0]), float(from_xy[1]))
+    for px, py in route:
+        if abs(px - here[0]) < 0.01 and abs(py - here[1]) < 0.01:
+            continue
+        lines.append("G1 X{:.2f} Y{:.2f} F{}".format(px, py, feedrate))
+        here = (px, py)
+    return lines
+
+
 def build_circuit_gcode(openf1_client, circuit_key, driver_number, now_utc, table_bounds, margin, flip_x, flip_y,
                         feedrate, label=None, report=None):
     """Orchestrates: get_latest_past_race_at_circuit -> get_laps ->

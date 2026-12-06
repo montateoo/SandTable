@@ -115,6 +115,26 @@
             <span class="help-block">{{ _('E.g. "ABU DHABI GP", in the free strip beside the outline. Applies to outlines built from now on; delete a cached outline to rebuild it.') }}</span>
         </div>
     </div>
+    <div class="control-group">
+        <div class="controls">
+            <label class="checkbox">
+                <input type="checkbox" data-bind="checked: settings.settings.plugins.f1sisyphus.erase_before_circuit"> {{ _('Wipe the table before the circuit') }}
+            </label>
+            <span class="help-block">{{ _('Race day runs the next SandTable eraser first (20-30 min), then brings the ball home along the table edge and draws the circuit. Skipped when the race starts sooner than the minutes below; an eraser still running at the cut-off is stopped.') }}</span>
+        </div>
+    </div>
+    <div class="control-group">
+        <label class="control-label">{{ _('Eraser: only with at least (min before the race)') }}</label>
+        <div class="controls">
+            <input type="number" class="input-mini" data-bind="value: settings.settings.plugins.f1sisyphus.eraser_min_minutes_before_race">
+        </div>
+    </div>
+    <div class="control-group">
+        <label class="control-label">{{ _('Eraser: stop it at (min before the race)') }}</label>
+        <div class="controls">
+            <input type="number" class="input-mini" data-bind="value: settings.settings.plugins.f1sisyphus.eraser_cutoff_minutes_before_race">
+        </div>
+    </div>
 
     <hr>
     <h5>{{ _('Live tracking') }}</h5>

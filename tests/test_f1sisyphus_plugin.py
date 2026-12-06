@@ -70,6 +70,9 @@ UTC = datetime.timezone.utc
 CET = datetime.timezone(datetime.timedelta(hours=1))
 ABU_DHABI = {"session_key": 11436, "circuit_key": 70, "country_name": "United Arab Emirates",
              "date_start": "2026-12-06T13:00:00+00:00", "meeting_key": 1302}
+# The plugin's clock is frozen here: the tests used to follow the real one and
+# started failing once the Abu Dhabi race (their fixture) had started.
+DAY_BEFORE = datetime.datetime(2026, 12, 5, 12, 0, tzinfo=UTC)
 
 
 class FakeSettings(object):
@@ -196,6 +199,8 @@ def plugin(monkeypatch):
             return {"meeting_key": meeting_key, "meeting_name": "Abu Dhabi Grand Prix"}
 
     monkeypatch.setattr(f1, "OpenF1Client", FakeOpenF1)
+    clock = {"now": DAY_BEFORE}
+    monkeypatch.setattr(f1, "_utcnow", lambda: clock["now"])
 
     p = f1.F1SisyphusPlugin()
     p.initialize()
@@ -219,7 +224,7 @@ def plugin(monkeypatch):
                                               send_plugin_message=lambda *a, **k: None)
     p._identifier = "f1sisyphus"
     p._run_bg = lambda target, *args: target(*args)  # synchronous for the tests
-    p.dev, p.bridge, p.upcoming, p.sent = dev, bridge, upcoming, sent
+    p.dev, p.bridge, p.upcoming, p.sent, p.clock = dev, bridge, upcoming, sent, clock
     return p
 
 
@@ -258,7 +263,7 @@ def test_keeper_disables_the_job_when_no_race_is_published(plugin):
 def test_wait_for_live_gives_up_and_still_reschedules_and_powers_off(plugin):
     plugin._phase = f1.race.PHASE_WAIT_FOR_LIVE
     plugin._upcoming_session = dict(ABU_DHABI)
-    plugin._wait_deadline = datetime.datetime.now(UTC) - datetime.timedelta(seconds=1)
+    plugin._wait_deadline = f1._utcnow() - datetime.timedelta(seconds=1)
     plugin._poll_session_live()
     assert plugin._phase == f1.race.PHASE_IDLE
     assert ("POST", "/sleep") in plugin.bridge.calls
@@ -269,7 +274,7 @@ def test_wait_for_live_gives_up_and_still_reschedules_and_powers_off(plugin):
 def test_wait_for_live_keeps_waiting_before_the_deadline(plugin):
     plugin._phase = f1.race.PHASE_WAIT_FOR_LIVE
     plugin._upcoming_session = dict(ABU_DHABI)
-    plugin._wait_deadline = datetime.datetime.now(UTC) + datetime.timedelta(minutes=30)
+    plugin._wait_deadline = f1._utcnow() + datetime.timedelta(minutes=30)
     plugin._poll_session_live()
     assert plugin._phase == f1.race.PHASE_WAIT_FOR_LIVE
     assert plugin.bridge.calls == []
@@ -403,6 +408,7 @@ def test_race_day_renames_an_older_outline_instead_of_rebuilding(plugin, monkeyp
     plugin.upcoming["race"] = dict(YAS)
     printed = []
     plugin._printer.select_file = lambda path, sd, printAfterSelect=False: printed.append(path)
+    plugin._phase = f1.race.PHASE_DRAW_CIRCUIT  # as start_race_cycle sets it
     plugin._begin_draw_circuit()
     assert files.moves == [("circuits/70.gcode", YAS_FILE)]
     assert printed == [YAS_FILE] and files.added == []
@@ -421,6 +427,7 @@ def test_race_day_build_still_gets_the_cached_name(plugin, monkeypatch):
     plugin._settings.values["next_race_cache"] = dict(YAS, meeting_name="Abu Dhabi Grand Prix")
     plugin.upcoming["race"] = dict(YAS)  # fresh from OpenF1: no meeting_name
     plugin._printer.select_file = lambda path, sd, printAfterSelect=False: None
+    plugin._phase = f1.race.PHASE_DRAW_CIRCUIT  # as start_race_cycle sets it
     plugin._begin_draw_circuit()
     assert labels == ["ABU DHABI GP"]
 
@@ -449,5 +456,200 @@ def test_override_to_another_circuit_is_named_after_its_key(plugin, monkeypatch)
     plugin.upcoming["race"] = dict(YAS)
     plugin._settings.values["circuit_key_override"] = 19  # Austria: Yas Marina names would be wrong
     plugin._printer.select_file = lambda path, sd, printAfterSelect=False: None
+    plugin._phase = f1.race.PHASE_DRAW_CIRCUIT  # as start_race_cycle sets it
     plugin._begin_draw_circuit()
     assert files.added == ["circuits/19.gcode"]
+
+
+# --- race day: wait for SandTable's boot safety, wipe the table, then the circuit (2026-12-06) ---
+
+ERASER = "eraser/wiper_2.gcode"
+WAKE = datetime.datetime(2026, 12, 6, 12, 1, tzinfo=UTC)  # Abu Dhabi: 13:00 UTC start, woken 60 min before
+
+
+def _until(cond, timeout=5.0):
+    import time
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if cond():
+            return True
+        time.sleep(0.01)
+    return cond()
+
+
+class TablePrinter(object):
+    """Printer + SandTable helpers, all writing to one timeline."""
+
+    def __init__(self, safe=(True, "done"), position=(0.0, 396.0)):
+        self.timeline = []
+        self.printing = False
+        self.safe = safe
+        self.position = position
+        self.erasers = []
+
+    # printer
+    def commands(self, cmds, tags=None, force=False):
+        for cmd in [cmds] if isinstance(cmds, str) else cmds:
+            self.timeline.append(("cmd", cmd))
+
+    def select_file(self, path, sd, printAfterSelect=False):
+        self.timeline.append(("print", path))
+        self.printing = True
+
+    def is_operational(self):
+        return True
+
+    def is_printing(self):
+        return self.printing
+
+    def cancel_print(self):
+        self.timeline.append(("cancel",))
+        self.printing = False
+
+    # SandTable helpers
+    def wait_until_safe(self, timeout):
+        self.timeline.append(("wait_until_safe", timeout))
+        return self.safe
+
+    def next_eraser(self):
+        self.erasers.append(ERASER)
+        return ERASER
+
+    def commanded_position(self):
+        return self.position
+
+    def helpers(self, plugin_id, *names):
+        if plugin_id != "sandtable":
+            return None
+        return {n: getattr(self, n) for n in names if n in ("wait_until_safe", "next_eraser", "commanded_position")}
+
+    def prints(self):
+        return [e[1] for e in self.timeline if e[0] == "print"]
+
+
+@pytest.fixture
+def race_day(plugin, monkeypatch):
+    monkeypatch.setattr(f1, "ERASER_WATCH_SECONDS", 0.01)
+    monkeypatch.setattr(f1, "ERASER_STOP_WAIT_SECONDS", 0.3)
+    monkeypatch.setattr(f1, "PRINTER_IDLE_STABLE_SECONDS", 0.0)
+    plugin.clock["now"] = WAKE
+    plugin._file_manager = FakeFiles(YAS_FILE)
+    plugin.upcoming["race"] = dict(YAS)
+    plugin._settings.values.update(table_max_x=370, table_max_y=400, erase_before_circuit=True,
+                                   eraser_min_minutes_before_race=35, eraser_cutoff_minutes_before_race=10,
+                                   sandtable_safety_timeout_seconds=600, eraser_feedrate=2000,
+                                   wait_for_live_poll_interval=30)
+    table = TablePrinter()
+    plugin._printer = table
+    plugin._plugin_manager = types.SimpleNamespace(get_helpers=table.helpers,
+                                                   send_plugin_message=lambda *a, **k: None)
+    plugin.table = table
+    yield plugin
+    with plugin._lock:  # let a watchdog thread still polling see the end
+        plugin._phase = f1.race.PHASE_IDLE
+
+
+def test_race_day_waits_for_boot_safety_then_wipes_then_draws(race_day):
+    p, table = race_day, race_day.table
+    ok, _ = p.start_race_cycle()
+    assert ok
+    assert table.timeline[0] == ("wait_until_safe", 600)  # before anything moves
+    assert table.timeline[1:] == [("cmd", "G1 F2000"), ("print", ERASER)]
+    assert p._phase == f1.race.PHASE_ERASE and p._status()["eraser_path"] == ERASER
+
+    table.printing = False
+    p.on_event(f1.Events.PRINT_DONE, {"path": ERASER, "name": "wiper_2.gcode"})
+    # wiper_2 ends top-left (0, 396): down the left edge, then the circuit from home.
+    assert table.timeline[3:] == [("cmd", "G1 X0.00 Y0.00 F3000"), ("print", YAS_FILE)]
+    assert p._phase == f1.race.PHASE_DRAW_CIRCUIT
+
+    table.printing = False
+    p.on_event(f1.Events.PRINT_DONE, {"path": YAS_FILE})
+    assert p._phase == f1.race.PHASE_WAIT_FOR_LIVE
+    assert table.erasers == [ERASER]
+
+
+def test_a_cancelled_eraser_still_gets_the_circuit_once(race_day):
+    p, table = race_day, race_day.table
+    p.start_race_cycle()
+    table.position = (365.0, 100.0)
+    table.printing = False
+    p.on_event(f1.Events.PRINT_CANCELLED, {"path": ERASER})
+    p.on_event(f1.Events.PRINT_FAILED, {"path": ERASER, "reason": "cancelled"})  # its twin
+    assert table.prints() == [ERASER, YAS_FILE]
+    assert ("cmd", "G1 X370.00 Y0.00 F3000") in table.timeline  # round the bottom-right corner
+    assert p._phase == f1.race.PHASE_DRAW_CIRCUIT
+
+
+def test_no_eraser_when_the_race_is_too_close(race_day):
+    p, table = race_day, race_day.table
+    p.clock["now"] = datetime.datetime(2026, 12, 6, 12, 40, tzinfo=UTC)  # late wake: 20 min to go
+    p.start_race_cycle()
+    assert table.prints() == [YAS_FILE] and table.erasers == []
+    assert p._phase == f1.race.PHASE_DRAW_CIRCUIT
+
+
+def test_no_eraser_when_switched_off(race_day):
+    p, table = race_day, race_day.table
+    p._settings.values["erase_before_circuit"] = False
+    p.start_race_cycle()
+    assert table.prints() == [YAS_FILE] and table.erasers == []
+
+
+def test_failed_boot_safety_moves_nothing_and_ends_race_day(race_day):
+    p, table = race_day, race_day.table
+    table.safe = (False, "homing failed: ALARM:9")
+    p.start_race_cycle()
+    assert table.prints() == [] and not any(e[0] == "cmd" for e in table.timeline)
+    assert "boot safety" in p._last_error and "ALARM:9" in p._last_error
+    assert p._phase == f1.race.PHASE_IDLE
+    assert ("Switch.Set", {"on": True, "toggle_after": 60}) in p.dev.log  # powered off
+    assert ("POST", "/sleep") in p.bridge.calls
+
+
+def test_stopped_while_waiting_for_boot_safety_prints_nothing(race_day):
+    p, table = race_day, race_day.table
+
+    def stop_meanwhile(timeout):
+        p._stop_cycle()
+        return True, "done"
+    table.wait_until_safe = stop_meanwhile
+    p.start_race_cycle()
+    assert table.prints() == [] and p._phase == f1.race.PHASE_IDLE
+
+
+def test_older_sandtable_without_helpers_draws_the_circuit_as_before(race_day):
+    p, table = race_day, race_day.table
+    p._plugin_manager.get_helpers = lambda *a: None
+    p.start_race_cycle()
+    assert table.prints() == [YAS_FILE]
+    assert table.timeline == [("print", YAS_FILE)]
+
+
+def test_eraser_still_running_at_the_cutoff_is_stopped_for_the_circuit(race_day):
+    p, table = race_day, race_day.table
+    p.start_race_cycle()
+    assert table.prints() == [ERASER]
+    p.clock["now"] = datetime.datetime(2026, 12, 6, 12, 50, 5, tzinfo=UTC)  # 10 min before the start
+    assert _until(lambda: ("cancel",) in table.timeline)
+    p.on_event(f1.Events.PRINT_CANCELLED, {"path": ERASER})
+    assert table.prints() == [ERASER, YAS_FILE]
+    assert table.timeline.count(("cancel",)) == 1
+
+
+def test_cutoff_without_a_stop_event_still_draws_the_circuit(race_day):
+    p, table = race_day, race_day.table
+    p.start_race_cycle()
+    p.clock["now"] = datetime.datetime(2026, 12, 6, 12, 55, tzinfo=UTC)
+    assert _until(lambda: table.prints() == [ERASER, YAS_FILE])
+    assert p._phase == f1.race.PHASE_DRAW_CIRCUIT
+
+
+def test_failed_circuit_print_still_waits_for_the_race(race_day):
+    p, table = race_day, race_day.table
+    p._settings.values["erase_before_circuit"] = False
+    p.start_race_cycle()
+    p.on_event(f1.Events.PRINT_FAILED, {"path": "eraser/other.gcode"})  # not ours: ignored
+    assert p._phase == f1.race.PHASE_DRAW_CIRCUIT
+    p.on_event(f1.Events.PRINT_FAILED, {"path": YAS_FILE, "reason": "error"})
+    assert p._phase == f1.race.PHASE_WAIT_FOR_LIVE
