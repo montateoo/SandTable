@@ -179,6 +179,11 @@ class FakePrinter(object):
 
     def resume_print(self):
         self.paused = False
+        self.resumed_after = len(self.sent)
+
+    def cancel_print(self):
+        self.cancelled = True
+        self.printing = self.paused = False
 
 
 class FakeSettings(object):
@@ -828,3 +833,165 @@ def test_cut_during_the_escape_still_escapes_next_boot(tmp_path):
     connect_and_wait(p2)
     assert p2._safety_state == "done", p2._safety_message
     assert grbl.crashed is None
+
+
+# ---- a print that starts before homing is done (f1sisyphus, race day 2026-12-06)
+FILE_TAGS = {"source:file", "filepos:0", "fileline:1"}
+CIRCUIT = ["G1 X20 Y30 F3000", "G90", "G1 X40 Y30", "G1 X40 Y60", "G1 X20 Y60"]
+
+
+def _until(cond, timeout=5.0):
+    import time
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if cond():
+            return True
+        time.sleep(0.01)
+    return cond()
+
+
+def start_print_early(p, lines):
+    """PrintStarted pauses the print, but OctoPrint pulls file lines until the
+    pause takes effect (a held line doesn't wait for an ok)."""
+    p._printer.printing = True
+    p.on_event(st.Events.PRINT_STARTED, {"path": "circuits/x.gcode"})
+    p._printer.commands(lines, tags=FILE_TAGS)
+
+
+def test_early_print_lines_are_held_and_sent_first_when_it_resumes(tmp_path):
+    grbl = SimGrbl(phys=(100, 100))
+    p = make_plugin(tmp_path, grbl)
+    start_print_early(p, CIRCUIT)
+    assert p._printer.paused
+    assert p._printer.dropped == CIRCUIT  # nothing reached GRBL, the G90 included
+    assert p._guard_held == CIRCUIT
+    connect_and_wait(p)
+    assert _until(lambda: not p._printer.paused), "the print was never resumed"
+    sent = p._printer.sent
+    # Homing first, then every held line in file order, then the resume.
+    assert sent.index("$H") < len(sent) - len(CIRCUIT)
+    assert sent[-len(CIRCUIT):] == CIRCUIT
+    assert p._printer.resumed_after == len(sent)
+    assert grbl.crashed is None and grbl.phys == [20, 60]
+    assert p._guard_held == [] and p._guard_dropped == 0
+
+
+def test_other_motion_is_still_dropped_not_replayed(tmp_path):
+    grbl = SimGrbl(phys=(100, 100))
+    p = make_plugin(tmp_path, grbl)
+    p._printer.commands(["G1 X10 Y10 F3000"])  # a plugin's command, not a print
+    connect_and_wait(p)
+    assert "G1 X10 Y10 F3000" not in p._printer.sent
+    assert p._guard_held == []
+
+
+def test_cancelled_early_print_forgets_its_held_lines(tmp_path):
+    grbl = SimGrbl(phys=(100, 100))
+    p = make_plugin(tmp_path, grbl)
+    start_print_early(p, CIRCUIT)
+    p._printer.printing = p._printer.paused = False
+    p.on_event(st.Events.PRINT_CANCELLED, {"path": "circuits/x.gcode"})
+    assert p._guard_held == []
+    connect_and_wait(p)
+    assert not any(c in p._printer.sent for c in CIRCUIT[2:])
+
+
+def test_print_that_did_not_pause_is_cancelled_not_resumed_with_a_hole(tmp_path):
+    grbl = SimGrbl(phys=(100, 100))
+    p = make_plugin(tmp_path, grbl)
+    p._printer.pause_print = lambda: None  # the pause never takes effect
+    start_print_early(p, CIRCUIT)
+    connect_and_wait(p)
+    assert _until(lambda: getattr(p._printer, "cancelled", False))
+    assert not any(c in p._printer.sent for c in CIRCUIT[2:])
+
+
+def test_too_many_held_lines_cancel_the_print(tmp_path, monkeypatch):
+    monkeypatch.setattr(st, "GUARD_HOLD_MAX_LINES", 3)
+    grbl = SimGrbl(phys=(100, 100))
+    p = make_plugin(tmp_path, grbl)
+    start_print_early(p, CIRCUIT)
+    assert len(p._guard_held) == 3 and p._guard_held_overflow
+    connect_and_wait(p)
+    assert _until(lambda: getattr(p._printer, "cancelled", False))
+    assert not any(c in p._printer.sent for c in CIRCUIT[2:])
+
+
+def test_failed_homing_leaves_the_early_print_paused(tmp_path):
+    grbl = SimGrbl(phys=(100, 100))
+    p = make_plugin(tmp_path, grbl)
+
+    def failing_home(cmd, _orig=grbl.handle):
+        if cmd.strip().upper().startswith("$H"):
+            return ["ALARM:9"]
+        return _orig(cmd)
+
+    grbl.handle = failing_home
+    start_print_early(p, CIRCUIT)
+    connect_and_wait(p)
+    assert p._safety_state == "failed"
+    assert p._printer.paused and not getattr(p._printer, "cancelled", False)
+    assert not any(c in p._printer.sent for c in CIRCUIT[2:])
+
+
+# ---- helpers for f1sisyphus
+def test_wait_until_safe(tmp_path):
+    grbl = SimGrbl(phys=(100, 100))
+    p = make_plugin(tmp_path, grbl)
+    ok, why = p.wait_until_safe(timeout=0.05)
+    assert not ok and "did not finish" in why
+    waiter = {}
+    t = threading.Thread(target=lambda: waiter.update(r=p.wait_until_safe(timeout=10)))
+    t.start()
+    connect_and_wait(p)
+    t.join(10)
+    assert waiter["r"] == (True, "done")
+
+
+def test_wait_until_safe_reports_a_failed_homing(tmp_path):
+    grbl = SimGrbl(phys=(100, 100))
+    p = make_plugin(tmp_path, grbl)
+    grbl.handle = (lambda cmd, _orig=grbl.handle:
+                   ["ALARM:9"] if cmd.strip().upper().startswith("$H") else _orig(cmd))
+    connect_and_wait(p)
+    ok, why = p.wait_until_safe(timeout=1)
+    assert not ok and "homing failed" in why
+
+
+def test_wait_until_safe_when_the_feature_is_off(tmp_path):
+    p = make_plugin(tmp_path, SimGrbl(phys=(100, 100)), safety_enabled=False)
+    assert p.wait_until_safe(timeout=0.01) == (True, "boot safety disabled")
+
+
+def test_commanded_position(tmp_path):
+    grbl = SimGrbl(phys=(100, 100))
+    p = make_plugin(tmp_path, grbl)
+    assert p.commanded_position() is None  # not homed yet
+    connect_and_wait(p)
+    assert p.commanded_position() == (0.0, 0.0)
+    p._printer.commands(["G1 X120.5 Y300 F3000"])
+    assert p.commanded_position() == (120.5, 300.0)
+
+
+class FakeFiles(object):
+    def __init__(self, names):
+        self.names = names
+
+    def list_files(self, path=None, recursive=True):
+        return {"local": {n: {"type": "machinecode", "path": "{}/{}".format(path, n)} for n in self.names}}
+
+
+def test_next_eraser_rotates_like_the_cycle(tmp_path):
+    p = make_plugin(tmp_path, SimGrbl(phys=(100, 100)), eraser_index=0)
+    p._file_manager = FakeFiles(["wiper_2.gcode", "wiper_1.gcode"])
+    assert p.next_eraser() == "eraser/wiper_1.gcode"
+    assert p.next_eraser() == "eraser/wiper_2.gcode"
+    assert p.next_eraser() == "eraser/wiper_1.gcode"
+    p._file_manager = FakeFiles([])
+    assert p.next_eraser() is None
+
+
+def test_helpers_are_exported():
+    st.__plugin_load__()
+    for name in ("wait_until_safe", "next_eraser", "commanded_position", "park_for_power_off"):
+        assert name in st.__plugin_helpers__

@@ -70,6 +70,13 @@ Restart OctoPrint afterwards.
   tested everything.**
 - **Power-off delay** — seconds the plug stays on after the cycle so the Pi can halt.
 - **Shut down the Pi** — issue a clean OS shutdown before the plug cuts power.
+- **Plug unreachable** — if the plug doesn't answer the power-off, keep retrying
+  every 30 s for `poweroff_retry_minutes` (default 10). If it still fails, the Pi's own
+  network is the likely culprit (an under-voltage can hang the Pi 3's Wi-Fi chip until
+  a reboot, while the drawing carries on over USB): with `poweroff_reboot_on_failure`
+  (default on) the plugin saves a `poweroff_pending.json` request, reboots once, and
+  after the reboot homes and powers off instead of drawing. A request older than 30
+  minutes is ignored, so a later manual power-on never switches itself off.
 
 ### Setting up the wake-up schedule (required)
 
@@ -87,6 +94,76 @@ the plugin begins the next cycle.
 > OctoPrint must be configured to **auto-connect to the printer on startup**
 > (Settings → Serial Connection → "Auto-connect on server startup"), otherwise the
 > plugin will wait and then give up.
+
+## Boot safety (blackout recovery)
+
+Blackouts cut power without warning and GRBL forgets where the carriage is. If the
+carriage is next to the frame, homing straight away can slam it into the edge.
+
+With **Settings → SandTable → Boot safety → Enabled**:
+
+- The work area (default 0–370 × 0–400 mm, G-code coordinates) is split into sectors,
+  2×2 quadrants by default. Each time the carriage changes sector, the sector is
+  written to the plugin's data folder on the SD card (`carriage_sector.json`). The
+  write is atomic (tmp + fsync + rename), so a power cut leaves the old file or the new
+  one, never a broken one. Writes happen only on a sector change, off the serial thread.
+- After **every** controller reset (power-on after a blackout or a clean shutdown,
+  or a reconnect by the auto-recovery), the plugin waits 20 s (*Settle after
+  connect*), reads the saved sector and GRBL's settings (`$$`), sends `$X`, then makes
+  a relative move towards the centre (a quarter of the table on each axis for a known
+  quadrant), and only then runs `$H`.
+- **GRBL limits during the sequence.** Before homing GRBL believes it is at 0,0, so
+  with soft limits on (`$20=1`) it refuses any escape towards X/Y 0 with ALARM:2.
+  The plugin therefore sets `$20=0` for the escape and `$20=1` again after homing.
+  It also sets `$21=1` (hard limits) during escape + homing, so touching a limit
+  switch stops the carriage at once, and `$21=0` afterwards, the same as the old
+  Event Manager sequence. A setting is changed only if it differs, and only put back
+  if it was changed. GRBL keeps settings in EEPROM, so the originals are saved to
+  `grbl_restore.json` in the plugin's data folder *before* anything changes. A
+  blackout in the middle is fixed at the next connect, even if boot safety has been
+  turned off since.
+- Until that is done, any motion from other plugins or OctoPrint scripts is held back,
+  and so are dwells (`G4`) and writes to `$20`/`$21`/`$22`. A print that starts early
+  is paused and resumed afterwards. The cycle waits for it too.
+
+**Why a box, not a point.** GRBL says `ok` as soon as it has *queued* a line and keeps
+about 16 moves queued, so the last line OctoPrint sent is ahead of the real carriage.
+One eraser sweep can also cross the whole table. The tracker therefore keeps the
+bounding box of every move that may still be running (the last 32 motion lines) and
+saves that box rounded out to whole sectors. When the box is inside one quadrant you
+get the behaviour described above. When it spans both halves of an axis (a blackout
+mid-sweep), that axis gets no escape, so the move never goes towards an edge the
+carriage might be next to. With 3×3 or 4×4 sectors the escape still works in more
+of these cases.
+
+**Who homes the table today.** OctoPrint's **Event Manager** (`config.yaml` →
+`events.subscriptions`, on `Connected`): `homing1` `G04P20.` → `homing2` `$21=1` →
+`homing3` `$H` → `homing4` `$21=0`. The "After serial connection" GCODE script is
+empty. These subscriptions can stay: while boot safety runs, all four are held back
+(the tab shows them), and with boot safety off they home the table as before.
+
+**Before turning it on:**
+
+1. Check GRBL `$22=1` (homing on).
+2. **Position after homing X/Y** defaults to 0 / 0. This GRBL sets the origin at the
+   home corner (MPos 0,0 and no work offset after `$H`).
+3. Press **Escape + home now** in the SandTable tab (this works even while the automatic
+   mode is off) and watch the first move. Then check `$20`/`$21` are back to their
+   values (`$$` in the terminal).
+
+## Park before power-off
+
+Before a scheduled power-off (the end of a cycle, **Simulate cycle-complete**, the
+`power_off_now` API, and F1 Sisyphus's own power-off through the
+`park_for_power_off` plugin helper), the plugin checks where the carriage is. If it
+is closer than **Park margin** (default 50 mm) to an edge, it moves inward just that
+far, perpendicular to that edge. Every move draws in the sand, so an axis that is
+already clear stays where it is. The plugin first sends `G4 P0`, whose `ok` means
+GRBL has finished everything it was sent, and waits for the park move to finish the
+same way. It writes the new sector to the SD card before the plug is told to switch
+off. Parking needs a known position (homed since the last reset); otherwise it is
+skipped and the power-off goes ahead. Boot safety still covers that case and
+blackouts. **Park away from the edges now** in the tab runs it on demand.
 
 ## Recommended first-run / test workflow
 
@@ -116,9 +193,10 @@ octoprint_sandtable/
   __init__.py   # plugin: mixins, state machine glue, power-off, API, autostart
   cycle.py      # pure cycle transitions + round-robin (unit-tested)
   plug.py       # smart-plug drivers (unit-tested)
+  safety.py     # boot safety: sector tracking, persistence, escape + homing sequence (unit-tested)
   templates/    # settings panel + status tab
   static/       # tab view model (JS) + CSS
-tests/          # pytest suite for cycle.py and plug.py
+tests/          # pytest suite (cycle, plug, safety + the plugin glue against a simulated GRBL)
 ```
 
 ## License

@@ -38,6 +38,13 @@ GRBL_RESTORE_FILE = "grbl_restore.json"  # GRBL settings changed for the sequenc
 # (homing, dwell) those oks pile up and arrive in a burst afterwards (seen on
 # the real table, 2026-12-02: 9 stray oks right after $H).
 SYNC_BARRIER = "$G"
+# A print started before the escape + homing finished (f1sisyphus on race day,
+# 2026-12-06): its file lines are held back, in order, and sent ahead of the
+# rest of the file when it resumes. Before, they were dropped: 465 lines of the
+# circuit (the GP name and 40% of the outline) were never drawn.
+GUARD_REPLAY_TAG = "plugin:sandtable:guard-replay"
+GUARD_HOLD_MAX_LINES = 50000  # beyond this the print is cancelled, never resumed with a hole
+GUARD_PAUSE_WAIT_SECONDS = 15.0  # how long a "Pausing" print gets to become "Paused"
 _SETTING_CMD_RE = re.compile(r"^\$(\d+)\s*=\s*(\S+)$")
 _GRBL_SETTING_RE = re.compile(r"^\$(\d+)\s*=\s*([-+]?[\d.]+)")
 _ALARM_CODE_RE = re.compile(r"alarm:\s*(\d+)", re.IGNORECASE)
@@ -121,6 +128,9 @@ class SandTablePlugin(
         self._safety_ready.set()
         self._guard_armed = False  # hold back everyone else's motion while set
         self._guard_dropped = 0
+        self._guard_lock = threading.Lock()
+        self._guard_held = []  # file lines of a print that started too early, in order
+        self._guard_held_overflow = False
         self._safety_running = False
         self._safety_rerun = False
         self._safety_state = "disabled"
@@ -271,6 +281,10 @@ class SandTablePlugin(
         elif event == Events.PRINT_DONE:
             self._run_bg(self._handle_print_done, payload)
         elif event in (Events.PRINT_FAILED, Events.PRINT_CANCELLED, Events.ERROR):
+            dropped, _ = self._take_held_lines()
+            if dropped:
+                self._logger.info("SandTable: boot safety: print stopped, forgetting its %d held line(s)",
+                                  len(dropped))
             self._run_bg(self._handle_print_stop, event, payload)
 
     # ------------------------------------------------------------- public ops
@@ -1114,19 +1128,69 @@ class SandTablePlugin(
         for note in result.get("notes") or []:
             self._logger.warning("SandTable: boot safety: %s", note)
 
-        self._guard_armed = False
+        with self._guard_lock:
+            self._guard_armed = False
+        held, overflow = self._take_held_lines()
         if self._guard_dropped:
             self._logger.warning("SandTable: boot safety held back %d motion command(s) from others",
                                  self._guard_dropped)
             self._guard_dropped = 0
         self._safety_ready.set()
-        if self._foreign_paused:
-            self._foreign_paused = False
-            if self._safety_blocking:
-                self._logger.warning("SandTable: leaving the paused print paused: homing failed")
-            elif self._printer.is_paused():
-                self._logger.info("SandTable: boot safety done, resuming the print it paused")
-                self._printer.resume_print()
+        foreign_paused, self._foreign_paused = self._foreign_paused, False
+        if foreign_paused:
+            self._resume_held_print(held, overflow)
+        elif held or overflow:
+            self._logger.warning("SandTable: boot safety: %d held print line(s) with no paused print to "
+                                 "send them to: dropped", len(held))
+
+    def _take_held_lines(self):
+        """The held file lines (and whether some didn't fit), emptying the buffer."""
+        with self._guard_lock:
+            held, self._guard_held = self._guard_held, []
+            overflow, self._guard_held_overflow = self._guard_held_overflow, False
+        return held, overflow
+
+    def _resume_held_print(self, held, overflow):
+        """Resume the print that boot safety paused, its held-back lines first.
+
+        OctoPrint drains its command queue before it reads the next file line,
+        so lines sent with printer.commands() while the print is paused go out,
+        in order, before the rest of the file."""
+        if self._safety_blocking:
+            self._logger.warning(
+                "SandTable: leaving the paused print paused: homing failed%s",
+                "" if not held else " (its first {} line(s) are held back: cancel it and start it "
+                                    "again rather than resuming it)".format(len(held)))
+            return
+        if not self._wait_paused(GUARD_PAUSE_WAIT_SECONDS):
+            if held or overflow:
+                # Resuming now would draw the file with a hole in it.
+                self._logger.error("SandTable: the print boot safety tried to pause kept going: cancelling "
+                                   "it rather than drawing it with %d line(s) missing", len(held))
+                self._printer.cancel_print()
+            return
+        if overflow:
+            self._logger.error("SandTable: more than %d print lines arrived during boot safety: cancelling "
+                               "the print rather than drawing it with lines missing", GUARD_HOLD_MAX_LINES)
+            self._printer.cancel_print()
+            return
+        if held:
+            self._logger.info("SandTable: boot safety done: sending the %d line(s) of the print it held back, "
+                              "then resuming it", len(held))
+            self._printer.commands(held, tags={GUARD_REPLAY_TAG})
+        else:
+            self._logger.info("SandTable: boot safety done, resuming the print it paused")
+        self._printer.resume_print()
+
+    def _wait_paused(self, timeout):
+        deadline = _now() + timeout
+        while True:
+            if self._printer.is_paused():
+                return True
+            pausing = getattr(self._printer, "is_pausing", None)
+            if not (pausing and pausing()) or _now() >= deadline:
+                return False
+            time.sleep(0.2)
 
     def _wait_for_safe_position(self):
         self._safety_gate_error = None
@@ -1140,6 +1204,41 @@ class SandTablePlugin(
             self._safety_gate_error = "boot-safety homing failed: {}".format(self._safety_blocking)
             return False
         return True
+
+    def wait_until_safe(self, timeout=None):
+        """Helper for other plugins (f1sisyphus): block until the boot-safety
+        escape + homing is done, so nothing moves while the position is unknown.
+        Returns (True, state) when the ball may move, (False, reason) when the
+        sequence failed or did not finish within `timeout` seconds."""
+        if not self._safety_enabled():
+            return True, "boot safety disabled"
+        if timeout is None:
+            timeout = self._safety_cfg["homing_timeout"] + self._safety_cfg["settle"] + 180
+        if not _wait_for(self._safety_ready, float(timeout)):
+            return False, "escape + homing did not finish within {:.0f}s ({})".format(
+                float(timeout), self._safety_state)
+        if self._safety_blocking:
+            return False, "homing failed: {}".format(self._safety_blocking)
+        return True, self._safety_state
+
+    def next_eraser(self):
+        """Helper for f1sisyphus: the next file of the eraser rotation, moving
+        the pointer on as a cycle would. None when the folder has no G-code."""
+        try:
+            return self._next_file("eraser")
+        except CycleError:
+            return None
+
+    def commanded_position(self):
+        """Helper: where the ball ends up once GRBL has drawn everything sent so
+        far, as (x, y) in mm, or None when that isn't known exactly."""
+        with self._tracker_lock:
+            if not self._tracker.frame_valid:
+                return None
+            ix, iy = self._tracker.position
+        if ix is None or iy is None or ix[1] - ix[0] > 0.5 or iy[1] - iy[0] > 0.5:
+            return None
+        return ((ix[0] + ix[1]) / 2.0, (iy[0] + iy[1]) / 2.0)
 
     def _send_and_wait(self, cmd, timeout, epoch):
         """Send one command and wait for GRBL's answer to *that* command.
@@ -1173,17 +1272,12 @@ class SandTablePlugin(
         if not cmd:
             return None
         ours = bool(tags) and any(str(t).startswith(SAFETY_TAG_PREFIX) for t in tags)
-        if self._guard_armed and not ours and safety.is_guarded_command(cmd):
-            # Position unknown and/or our escape (relative mode!) in progress:
-            # an absolute move from someone else now could hit the frame. Also
-            # dwells and $20/$21/$22 writes (the Event Manager homing on connect).
-            if self._guard_dropped == 0:
-                self._logger.warning(
-                    "SandTable: boot safety holding back %r (and any further motion) until escape + homing is done",
-                    cmd,
-                )
-            self._guard_dropped += 1
-            return (None,)
+        if self._guard_armed and not ours:
+            from_file = bool(tags) and "source:file" in tags
+            if from_file or safety.is_guarded_command(cmd):
+                with self._guard_lock:
+                    if self._guard_armed:  # not disarmed meanwhile
+                        return self._hold_back(cmd, from_file)
         waiter = self._await
         if waiter is not None and ours and waiter["tag"] in tags:
             if waiter["armed"] and cmd.strip().upper() == SYNC_BARRIER:
@@ -1197,6 +1291,32 @@ class SandTablePlugin(
                 self._tracker.on_homing_started(self._safety_cfg["home"], _now())
             self._persist_if_changed(pin=True)  # a cut-short homing must still escape next boot
         return None
+
+    def _hold_back(self, cmd, from_file):
+        """Position unknown and/or our escape (relative mode!) in progress: an
+        absolute move from someone else now could hit the frame. Also dwells and
+        $20/$21/$22 writes (the Event Manager homing on connect). A print's
+        lines are all kept, in order (a G90/G91 too: it must not reach GRBL in
+        the middle of the escape or out of order), and sent before the rest of
+        the file when it resumes; everything else is dropped. Caller holds
+        _guard_lock."""
+        if from_file:
+            if not self._guard_held and not self._guard_held_overflow:
+                self._logger.warning(
+                    "SandTable: boot safety holding back a print from %r on until escape + homing is done; "
+                    "its lines are sent when it resumes", cmd)
+            if len(self._guard_held) < GUARD_HOLD_MAX_LINES:
+                self._guard_held.append(cmd)
+            else:
+                self._guard_held_overflow = True
+            return (None,)
+        if self._guard_dropped == 0:
+            self._logger.warning(
+                "SandTable: boot safety holding back %r (and any further motion) until escape + homing is done",
+                cmd,
+            )
+        self._guard_dropped += 1
+        return (None,)
 
     def on_gcode_sent(self, comm_instance, phase, cmd, cmd_type, gcode, subcode=None, tags=None, *args, **kwargs):
         if not cmd:
@@ -1651,4 +1771,7 @@ def __plugin_load__():
         get_status=__plugin_implementation__.get_status,
         skip_current=__plugin_implementation__.skip_current,
         park_for_power_off=__plugin_implementation__.park_for_power_off,
+        wait_until_safe=__plugin_implementation__.wait_until_safe,
+        next_eraser=__plugin_implementation__.next_eraser,
+        commanded_position=__plugin_implementation__.commanded_position,
     )
