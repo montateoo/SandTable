@@ -180,6 +180,12 @@ def place_label(text, outline_points, area, gap=12.0, min_height=20.0, max_heigh
         if best is None or unit > best[0] * 1.05:
             best = (unit, name)
     if best is None or best[0] * CAP < min_height:
+        # A circuit as wide as tall fills the table both ways: no strip. Its
+        # bounding box usually has a big empty pocket, though (Monaco,
+        # Qatar, Australia, Hungary in 2027).
+        inside = _place_inside(glyph_pts, outline_points, area, gap, min_height, max_height)
+        if inside is not None:
+            return inside
         height = 0.0 if best is None else best[0] * CAP
         return None, None, "no free strip beside the outline fits letters {:.0f} mm high (needs {:.0f})".format(
             height, min_height)
@@ -205,6 +211,98 @@ def place_label(text, outline_points, area, gap=12.0, min_height=20.0, max_heigh
     else:
         baseline = [i for i, (_, gy) in enumerate(glyph_pts) if gy == 0]
     return pts, baseline, {"strip": name, "letter_height": unit * CAP}
+
+
+INSIDE_GRID = 2.0  # mm: resolution of the free-sand map used for a label inside the outline's box
+
+
+def _place_inside(glyph_pts, outline_points, area, gap, min_height, max_height):
+    """The label in the largest empty pocket inside the outline's bounding box,
+    at least `gap` from the track everywhere: horizontal or vertical (reading
+    bottom to top), whichever takes the bigger letters (horizontal on a tie),
+    centred in the pocket. Same return as place_label (strip "inside"), or None."""
+    step = INSIDE_GRID
+    ax0, ax1, ay0, ay1 = area
+    cols = int((ax1 - ax0) / step) + 1
+    rows = int((ay1 - ay0) / step) + 1
+    blocked = [[0] * cols for _ in range(rows)]
+    reach = int(math.ceil((gap + step) / step))
+    limit = (gap + step / 2.0) ** 2
+    pts = list(outline_points) + [outline_points[0]]
+    for (x0, y0), (x1, y1) in zip(pts, pts[1:]):
+        n = max(1, int(math.hypot(x1 - x0, y1 - y0) / step))
+        for k in range(n + 1):
+            px = x0 + (x1 - x0) * k / float(n)
+            py = y0 + (y1 - y0) * k / float(n)
+            ci, cj = int(round((py - ay0) / step)), int(round((px - ax0) / step))
+            for i in range(max(0, ci - reach), min(rows, ci + reach + 1)):
+                dy2 = (ay0 + i * step - py) ** 2
+                row = blocked[i]
+                for j in range(max(0, cj - reach), min(cols, cj + reach + 1)):
+                    if dy2 + (ax0 + j * step - px) ** 2 <= limit:
+                        row[j] = 1
+    # 2-D prefix sums: any blocked point inside a window -> it doesn't fit
+    acc = [[0] * (cols + 1) for _ in range(rows + 1)]
+    for i in range(rows):
+        run = 0
+        for j in range(cols):
+            run += blocked[i][j]
+            acc[i + 1][j + 1] = acc[i][j + 1] + run
+
+    def spots(w_mm, h_mm):
+        nw, nh = int(math.ceil(w_mm / step)) + 1, int(math.ceil(h_mm / step)) + 1
+        out = []
+        for i in range(rows - nh + 1):
+            for j in range(cols - nw + 1):
+                if acc[i + nh][j + nw] - acc[i][j + nw] - acc[i + nh][j] + acc[i][j] == 0:
+                    out.append((i, j))
+        return out
+
+    gx0, gx1, gy0, gy1 = _extent(glyph_pts)
+    length, depth = gx1 - gx0, gy1 - gy0
+    best = None
+    for name, box in (("above", lambda u: (length * u, depth * u)), ("left", lambda u: (depth * u, length * u))):
+        lo, hi = min_height / CAP, max_height / CAP
+        if not spots(*box(lo)):
+            continue
+        if spots(*box(hi)):
+            lo = hi
+        while hi - lo > 0.05:  # bigger letters fit in fewer places: bisect
+            mid = (lo + hi) / 2.0
+            lo, hi = (mid, hi) if spots(*box(mid)) else (lo, mid)
+        if best is None or lo > best[0] + 1e-9:
+            best = (lo, name)
+    if best is None:
+        return None
+    unit, name = best
+    w_mm, h_mm = (length * unit, depth * unit) if name == "above" else (depth * unit, length * unit)
+    found = spots(w_mm, h_mm)
+    ci = sum(i for i, _ in found) / float(len(found))
+    cj = sum(j for _, j in found) / float(len(found))
+    i, j = min(found, key=lambda s: (s[0] - ci) ** 2 + (s[1] - cj) ** 2)
+    placed = [_ORIENT[name](gx * unit, gy * unit) for gx, gy in glyph_pts]
+    px0, _, py0, _ = _extent(placed)
+    nw, nh = int(math.ceil(w_mm / step)) + 1, int(math.ceil(h_mm / step)) + 1
+    # centre the text in its window (the window is up to one grid step larger)
+    dx = ax0 + j * step + ((nw - 1) * step - w_mm) / 2.0 - px0
+    dy = ay0 + i * step + ((nh - 1) * step - h_mm) / 2.0 - py0
+    placed = [(x + dx, y + dy) for x, y in placed]
+    baseline = [k for k, (_, gy) in enumerate(glyph_pts) if gy == 0]
+    return placed, baseline, {"strip": "inside", "letter_height": unit * CAP}
+
+
+def _ride(outline_points, i, j):
+    """Outline indices from i to j (both included), the shorter way round."""
+    n = len(outline_points)
+
+    def seg(a, b):
+        (ax, ay), (bx, by) = outline_points[a], outline_points[b]
+        return math.hypot(bx - ax, by - ay)
+
+    fwd = [(i + k) % n for k in range((j - i) % n + 1)]
+    bwd = [(i - k) % n for k in range((i - j) % n + 1)]
+    length = lambda idx: sum(seg(a, b) for a, b in zip(idx, idx[1:]))  # noqa: E731
+    return fwd if length(fwd) <= length(bwd) else bwd
 
 
 def path_to_start(outline_points, from_xy):
@@ -260,6 +358,8 @@ def label_route(text, outline_points, area, start_near, **layout):
     if pts is None:
         return None, info
     last = len(pts) - 1
+    if info["strip"] == "inside":
+        return _inside_route(pts, baseline, outline_points, start_near), info
     forward = _dist2(pts[0], start_near) <= _dist2(pts[last], start_near)
     # Leave from the baseline point nearest the outline; of points within
     # LEADER_SLACK of the nearest, the one that needs the least riding back.
@@ -273,3 +373,26 @@ def label_route(text, outline_points, area, start_near, **layout):
         route = pts[::-1] + pts[1:s + 1]
     route += path_to_start(outline_points, pts[s])
     return route, info
+
+
+def _inside_route(pts, baseline, outline_points, start_near):
+    """Lead-in for a label inside the outline's box. A straight line from home
+    would cross the track, so the ball rides the outline's own path (drawn
+    over right after, so it doesn't show) to the point nearest the label,
+    crosses on the short leader, writes the label, comes back the same way and
+    rides on to the start/finish. Visible extras: the line from home to the
+    track and the leader."""
+    reach = {i: math.sqrt(_dist2(pts[i], outline_points[_nearest(outline_points, pts[i])])) for i in baseline}
+    b = min(baseline, key=lambda i: (reach[i], i))
+    k_label = _nearest(outline_points, pts[b])
+    k_home = _nearest(outline_points, start_near)
+    route = [outline_points[k] for k in _ride(outline_points, k_home, k_label)]
+    last = len(pts) - 1
+    if b > 0:
+        label = pts[b::-1] + pts[1:] + pts[last - 1:b - 1:-1]
+    else:
+        label = pts + pts[last - 1::-1]
+    route += label
+    route.append(outline_points[k_label])
+    route += path_to_start(outline_points, outline_points[k_label])[1:]
+    return route

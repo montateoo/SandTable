@@ -114,10 +114,67 @@ def test_wide_circuit_gets_the_name_above_it_reading_left_to_right():
     assert pts[0][0] < pts[-1][0]
 
 
+def _serpentine(spacing=30.0):
+    """An 'outline' snaking across the whole area: no strip, no pocket."""
+    pts, y, left = [], AREA[2], True
+    while y <= AREA[3]:
+        xs = (AREA[0], AREA[1]) if left else (AREA[1], AREA[0])
+        pts += [(xs[0] + (xs[1] - xs[0]) * k / 40.0, y) for k in range(41)]
+        y, left = y + spacing, not left
+    return pts
+
+
 def test_no_room_means_no_name():
-    pts, baseline, reason = lettering.place_label("ABU DHABI GP", _box(10, 360, 10, 390), AREA)
+    pts, baseline, reason = lettering.place_label("ABU DHABI GP", _serpentine(), AREA)
     assert pts is None and baseline is None
     assert "no free strip" in reason
+
+
+def _dist_to_outline(p, outline):
+    best = float("inf")
+    for (ax, ay), (bx, by) in zip(outline, outline[1:] + outline[:1]):
+        dx, dy = bx - ax, by - ay
+        t = 0.0 if dx == dy == 0 else max(0.0, min(1.0, ((p[0] - ax) * dx + (p[1] - ay) * dy) / (dx * dx + dy * dy)))
+        best = min(best, math.hypot(p[0] - ax - t * dx, p[1] - ay - t * dy))
+    return best
+
+
+# 2027: Australia, Monaco, Hungary, Qatar are as wide as tall: no strip beside
+# them, but an empty pocket inside their box. An L-shaped circuit hugging two edges:
+L_SHAPE = ([(10 + 3.5 * k, 10.0) for k in range(100)] + [(360.0, 10 + 3.8 * k) for k in range(100)]
+           + [(360 - 0.6 * k, 390.0) for k in range(100)] + [(300.0, 390 - 3.2 * k) for k in range(100)]
+           + [(300 - 2.9 * k, 70.0) for k in range(100)] + [(10.0, 70 - 0.6 * k) for k in range(100)])
+
+
+def test_circuit_filling_the_table_gets_the_name_in_the_empty_pocket():
+    pts, baseline, info = lettering.place_label("MONACO GP", L_SHAPE, AREA)
+    assert info["strip"] == "inside" and 20 <= info["letter_height"] <= 40
+    x0, x1, y0, y1 = _extent(pts)
+    assert AREA[0] <= x0 and x1 <= AREA[1] and AREA[2] <= y0 and y1 <= AREA[3]
+    assert min(_dist_to_outline(p, L_SHAPE) for p in pts) >= GAP - 1.0  # grid tolerance
+    assert baseline and all(i < len(pts) for i in baseline)
+
+
+def test_a_strip_still_wins_when_one_fits():
+    _, _, info = lettering.place_label("ABU DHABI GP", _box(100, 270, 10, 390), AREA)
+    assert info["strip"] == "left"
+
+
+def test_inside_route_rides_the_track_and_crosses_only_on_the_short_leader():
+    pts, baseline, _ = lettering.place_label("MONACO GP", L_SHAPE, AREA)
+    route, info = lettering.label_route("MONACO GP", L_SHAPE, AREA, start_near=(0.0, 0.0))
+    assert info["strip"] == "inside"
+    track, label = set(L_SHAPE), set(pts)
+    assert route[0] == L_SHAPE[lettering._nearest(L_SHAPE, (0.0, 0.0))]  # home -> track first
+    assert label <= set(route)
+    crossings = [(a, b) for a, b in zip(route, route[1:])
+                 if not ({a, b} <= track or {a, b} <= label)]
+    assert len(crossings) == 2                      # over to the name and back, same line
+    (a, b), (c, d) = crossings
+    assert (a, b) == (d, c) and b in [pts[i] for i in baseline]
+    assert math.hypot(b[0] - a[0], b[1] - a[1]) <= GAP + 2 * lettering.INSIDE_GRID + 1
+    # ends next to start/finish: the outline's own first move closes it
+    assert route[-1] in (L_SHAPE[1], L_SHAPE[-1]) or route[-1] == L_SHAPE[0]
 
 
 def test_a_long_name_gets_smaller_letters_or_none():

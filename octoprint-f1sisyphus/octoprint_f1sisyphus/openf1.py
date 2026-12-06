@@ -92,8 +92,15 @@ class OpenF1Client(object):
     def get_latest_past_race_at_circuit(self, circuit_key, before_utc):
         """The most recent Race session at circuit_key starting strictly
         before before_utc, or None if this circuit has no past race yet."""
-        sessions = self.get_sessions(circuit_key=circuit_key, session_name="Race") or []
-        candidates = [s for s in sessions if _session_date(s) and _session_date(s) < before_utc]
+        return self.get_latest_past_session_at_circuit(circuit_key, before_utc, "Race")
+
+    def get_latest_past_session_at_circuit(self, circuit_key, before_utc, session_name):
+        """The most recent `session_name` session ("Race", "Qualifying") at
+        circuit_key starting strictly before before_utc (cancelled ones
+        skipped), or None."""
+        sessions = self.get_sessions(circuit_key=circuit_key, session_name=session_name) or []
+        candidates = [s for s in sessions
+                      if _session_date(s) and _session_date(s) < before_utc and not s.get("is_cancelled")]
         if not candidates:
             return None
         return max(candidates, key=_session_date)

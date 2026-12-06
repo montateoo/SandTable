@@ -139,3 +139,13 @@ def test_get_meeting_returns_the_meeting_or_none(fake_requests):
     assert url == "https://api.openf1.org/v1/meetings" and params == {"meeting_key": 1302}
     fake_requests.json_to_return = []
     assert openf1.OpenF1Client().get_meeting(9999) is None
+
+
+def test_latest_past_qualifying_skips_future_and_cancelled_sessions(fake_requests):
+    cancelled = _session(4, "2026-05-31T13:00:00Z")
+    cancelled["is_cancelled"] = True
+    fake_requests.json_to_return = [_session(1, "2026-05-30T14:00:00Z"), cancelled,
+                                    _session(3, "2026-08-01T13:00:00Z")]
+    result = openf1.OpenF1Client().get_latest_past_session_at_circuit(19, NOW, "Qualifying")
+    assert result["session_key"] == 1
+    assert fake_requests.last[2] == {"circuit_key": 19, "session_name": "Qualifying"}

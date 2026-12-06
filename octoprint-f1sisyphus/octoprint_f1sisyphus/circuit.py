@@ -261,7 +261,8 @@ def edge_return_moves(from_xy, table_bounds, feedrate):
 
 def build_circuit_gcode(openf1_client, circuit_key, driver_number, now_utc, table_bounds, margin, flip_x, flip_y,
                         feedrate, label=None, report=None):
-    """Orchestrates: get_latest_past_race_at_circuit -> get_laps ->
+    """Orchestrates: get_latest_past_race_at_circuit (else the latest
+    qualifying there) -> get_laps ->
     pick_reference_lap -> get_location -> filter_points_to_lap ->
     compute_bounds -> make_transform -> points_to_gcode. Raises CircuitError
     with a clear message at any missing-data step.
@@ -278,7 +279,12 @@ def build_circuit_gcode(openf1_client, circuit_key, driver_number, now_utc, tabl
     try:
         past_race = openf1_client.get_latest_past_race_at_circuit(circuit_key, now_utc)
         if past_race is None:
-            raise CircuitError("No past race found at circuit_key={!r} yet".format(circuit_key))
+            # A circuit back on the calendar after years (2027: Portimao and
+            # Istanbul, last raced 2020-21; OpenF1 starts in 2023): its
+            # qualifying the day before gives the same outline and bounds.
+            past_race = openf1_client.get_latest_past_session_at_circuit(circuit_key, now_utc, "Qualifying")
+        if past_race is None:
+            raise CircuitError("No past race or qualifying found at circuit_key={!r} yet".format(circuit_key))
 
         session_key = past_race["session_key"]
         laps = openf1_client.get_laps(session_key, driver_number) or []

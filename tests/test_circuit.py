@@ -108,15 +108,23 @@ def test_circuit_files_are_named_after_circuit_and_location(name, location, expe
 
 # --- build_circuit_gcode orchestration (fixture-backed, not a live client) ---
 class FakeOpenF1:
-    def __init__(self, past_race=None, laps=None, points=None):
+    def __init__(self, past_race=None, laps=None, points=None, past_quali=None):
         self._past_race = past_race
+        self._past_quali = past_quali
         self._laps = laps or []
         self._points = points or []
+        self.asked = []
 
     def get_latest_past_race_at_circuit(self, circuit_key, before_utc):
+        self.asked.append("Race")
         return self._past_race
 
+    def get_latest_past_session_at_circuit(self, circuit_key, before_utc, session_name):
+        self.asked.append(session_name)
+        return self._past_quali if session_name == "Qualifying" else self._past_race
+
     def get_laps(self, session_key, driver_number):
+        self.laps_for = session_key
         return self._laps
 
     def get_location(self, session_key, driver_number):
@@ -303,3 +311,27 @@ def test_edge_return_never_leaves_the_border():
                          for m in circuit.edge_return_moves(start, TABLE, 3000)]
         for (x0, y0), (x1, y1) in zip(pts[1:], pts[2:]):
             assert (x0 == x1 and x0 in (0, 370)) or (y0 == y1 and y0 in (0, 400))
+
+
+# ---- a circuit back after years: no past race in OpenF1, its qualifying instead
+LAP = [{"date_start": "2026-06-28T13:00:00Z", "lap_duration": 80.0, "is_pit_out_lap": False}]
+PTS = [{"date": "2026-06-28T13:00:10Z", "x": 0, "y": 0}, {"date": "2026-06-28T13:00:20Z", "x": 5, "y": 5}]
+
+
+def test_build_falls_back_to_the_latest_qualifying_without_a_past_race():
+    client = FakeOpenF1(past_race=None, past_quali={"session_key": 77}, laps=LAP, points=PTS)
+    gcode = circuit.build_circuit_gcode(client, 149, 1, None, TABLE_BOUNDS, 0, False, False, 3000)
+    assert client.asked == ["Race", "Qualifying"] and client.laps_for == 77
+    assert "G1 X0.00 Y0.00 F3000" in gcode
+
+
+def test_a_past_race_is_preferred_to_qualifying():
+    client = FakeOpenF1(past_race={"session_key": 5}, past_quali={"session_key": 77}, laps=LAP, points=PTS)
+    circuit.build_circuit_gcode(client, 19, 1, None, TABLE_BOUNDS, 0, False, False, 3000)
+    assert client.asked == ["Race"] and client.laps_for == 5
+
+
+def test_no_race_and_no_qualifying_yet_is_an_error():
+    client = FakeOpenF1(past_race=None, past_quali=None)
+    with pytest.raises(circuit.CircuitError, match="race or qualifying"):
+        circuit.build_circuit_gcode(client, 149, 1, None, TABLE_BOUNDS, 0, False, False, 3000)
